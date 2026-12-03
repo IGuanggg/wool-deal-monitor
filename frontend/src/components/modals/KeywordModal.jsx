@@ -70,9 +70,10 @@ export default function KeywordModal({ mode, initial, onSubmit, onClose }) {
             >
               <SelectTrigger><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">双源聚合（值得买 + 线报酷/RSS）</SelectItem>
+                <SelectItem value="all">三源聚合（值得买 + 线报酷 + 线报屋）</SelectItem>
                 <SelectItem value="smzdm">仅什么值得买</SelectItem>
                 <SelectItem value="xianbao">仅线报酷 / RSS 聚合</SelectItem>
+                <SelectItem value="hxm5">仅线报屋推送</SelectItem>
               </SelectContent>
             </Select>
           </div>

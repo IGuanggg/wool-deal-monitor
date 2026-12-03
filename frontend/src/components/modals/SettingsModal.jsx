@@ -51,7 +51,7 @@ export default function SettingsModal({ onClose }) {
         <DialogHeader>
           <DialogTitle>数据源与系统设置</DialogTitle>
           <DialogDescription>
-            管理双源聚合抓取（什么值得买 + 线报酷开放 API + 自定义 RSSHub 源）及钉钉卡片公网图片服务。
+            管理多源聚合抓取（什么值得买 + 线报酷开放 API + 线报屋推送 + 自定义 RSSHub 源）及钉钉卡片公网图片服务。
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">

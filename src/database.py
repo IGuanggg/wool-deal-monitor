@@ -19,6 +19,10 @@ DEFAULT_GLOBAL_SETTINGS = [
     ("xianbao_enabled", "true", "是否启用线报酷开放 API 数据源"),
     ("xianbao_base_url", "https://new.xianbao.fun", "线报酷 API 基础域名"),
     ("custom_rss_urls", "", "自定义 RSS/Atom 订阅源（每行一个 URL）"),
+    # 线报屋（hxm5.com）推送数据源：站点对大陆机房 IP 丢包，需经中转
+    ("hxm5_enabled", "true", "是否启用线报屋推送数据源"),
+    ("hxm5_base_url", "http://103.79.118.103:15900", "线报屋 API 中转地址"),
+    ("hxm5_search_pages", "1", "线报屋每个关键词抓取页数（1-5）"),
     # 钉钉通知
     ("dingtalk_webhook", "", "全局钉钉机器人 Webhook URL"),
     ("dingtalk_secret", "", "全局钉钉机器人加签密钥 (SEC...)"),

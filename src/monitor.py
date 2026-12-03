@@ -31,6 +31,7 @@ from .notifiers_ext import (
     PushPlusNotifier,
     WeChatCloudAPINotifier,
 )
+from .hxm5_crawler import Hxm5Crawler
 from .wechat_notifier import WeChatNotifier
 from .wxpusher_notifier import WxPusherNotifier
 from .xianbao_crawler import XianbaoAggregator, matches_text_rules, parse_deal_price
@@ -149,6 +150,28 @@ class SMZDMMonitor:
                 )
             )
 
+        if scope in ("all", "hxm5"):
+            hxm5_enabled = _as_bool(self.db.get_config("hxm5_enabled"), True)
+            if hxm5_enabled:
+                hxm5_base = (self.db.get_config("hxm5_base_url") or "").strip()
+                hxm5_pages = self.db.get_config("hxm5_search_pages") or "1"
+                try:
+                    pages = int(str(hxm5_pages).strip() or 1)
+                except ValueError:
+                    pages = 1
+                crawler = Hxm5Crawler(
+                    base_url=hxm5_base,
+                    relay_key=os.getenv("HXM5_RELAY_KEY", "").strip(),
+                )
+                fetch_jobs.append(
+                    crawler.fetch_search(
+                        session=session,
+                        keyword=keyword,
+                        pages=pages,
+                        limit=20,
+                    )
+                )
+
         if scope in ("all", "xianbao"):
             xianbao_enabled = _as_bool(self.db.get_config("xianbao_enabled"), True)
             if xianbao_enabled:
@@ -208,7 +231,13 @@ class SMZDMMonitor:
                 continue
 
             if not matches_text_rules(title, must_contain=must_contain, exclude_words=exclude_words):
-                continue
+                summary = self._clean_display_text(product.get("article_summary"), "")
+                if not summary or not matches_text_rules(
+                    f"{title} {summary}",
+                    must_contain=must_contain,
+                    exclude_words=exclude_words,
+                ):
+                    continue
 
             parsed_price = product.get("parsed_price")
             if parsed_price is None:

@@ -23,6 +23,8 @@ services:
       - MONITOR_BARK_URL=${MONITOR_BARK_URL:-}
       - MONITOR_DINGTALK_WEBHOOK=${MONITOR_DINGTALK_WEBHOOK:-}
       - MONITOR_DINGTALK_SECRET=${MONITOR_DINGTALK_SECRET:-}
+      # 线报屋(hxm5.com)中转密钥：站点屏蔽大陆机房 IP，抓取经中转服务器透传
+      - HXM5_RELAY_KEY=${HXM5_RELAY_KEY:-}
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
