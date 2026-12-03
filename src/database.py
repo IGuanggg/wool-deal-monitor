@@ -572,3 +572,11 @@ class DatabaseManager:
             "host": host,
             "port": int(port),
         }
+
+    def checkpoint_wal(self) -> None:
+        """优雅关闭前将 SQLite WAL 日志完整合并落盘，防止容器更新重建时丢失最近写入的数据。"""
+        try:
+            with self.connect() as conn:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except Exception:
+            pass

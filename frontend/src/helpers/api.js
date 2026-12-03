@@ -1,21 +1,158 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 
+const TOKEN_STORAGE_KEY = "wool_monitor_access_token";
+
+export function getStoredToken() {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+}
+
+export function setStoredToken(token) {
+  if (token) {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  }
+}
+
+export function clearStoredToken() {
+  localStorage.removeItem(TOKEN_STORAGE_KEY);
+}
+
 export async function apiRequest(path, options = {}) {
+  const token = getStoredToken();
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-Access-Token": token } : {}),
+    ...(options.headers || {}),
+  };
+
   const response = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
-  const data = await response.json();
+
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    data = {};
+  }
+
+  if (response.status === 401 && path !== "/api/auth/login") {
+    clearStoredToken();
+    window.dispatchEvent(new CustomEvent("wool:unauthorized"));
+    throw new Error(data.detail || data.message || "密码未验证或会话已过期");
+  }
+
   if (!response.ok) {
     throw new Error(data.detail || data.message || `HTTP ${response.status}`);
   }
   return data;
 }
 
-export function useSchemes() {
+/* ==================== 单密码认证 API ==================== */
+export function useAuthCheck() {
+  return useQuery({
+    queryKey: ["auth-check"],
+    queryFn: () => apiRequest("/api/auth/check").then((r) => r.data),
+    retry: false,
+  });
+}
+
+export function useLogin() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (password) =>
+      apiRequest("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({ password }),
+      }),
+    onSuccess: (res) => {
+      if (res.data?.token) {
+        setStoredToken(res.data.token);
+      }
+      qc.invalidateQueries();
+    },
+  });
+}
+
+export function useChangePassword() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ current_password, new_password }) =>
+      apiRequest("/api/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ current_password, new_password }),
+      }),
+    onSuccess: (res) => {
+      if (res.data?.token) {
+        setStoredToken(res.data.token);
+      }
+      qc.invalidateQueries({ queryKey: ["auth-check"] });
+    },
+  });
+}
+
+/* ==================== 防数据丢失备份恢复 API ==================== */
+export async function fetchExportBackupJson() {
+  const res = await apiRequest("/api/backup/export-json");
+  return res.data;
+}
+
+export function useImportBackupJson() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ bundle, mode }) =>
+      apiRequest("/api/backup/import-json", {
+        method: "POST",
+        body: JSON.stringify({ bundle, mode }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries();
+    },
+  });
+}
+
+export function useSnapshots() {
+  return useQuery({
+    queryKey: ["db-snapshots"],
+    queryFn: () => apiRequest("/api/backup/snapshots").then((r) => r.data),
+  });
+}
+
+export function useCreateSnapshot() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => apiRequest("/api/backup/snapshots", { method: "POST" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["db-snapshots"] });
+      qc.invalidateQueries({ queryKey: ["system-info"] });
+    },
+  });
+}
+
+export function useRestoreSnapshot() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (filename) =>
+      apiRequest(`/api/backup/snapshots/${encodeURIComponent(filename)}/restore`, {
+        method: "POST",
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries();
+    },
+  });
+}
+
+export function getSnapshotDownloadUrl(filename) {
+  const token = getStoredToken();
+  return `/api/backup/snapshots/${encodeURIComponent(filename)}?access_token=${encodeURIComponent(token)}`;
+}
+
+/* ==================== 监控业务 API ==================== */
+export function useSchemes(enabled = true) {
   return useQuery({
     queryKey: ["schemes"],
     queryFn: () => apiRequest("/api/schemes").then((r) => r.data),
+    enabled,
     refetchInterval: 15000,
   });
 }
@@ -44,73 +181,38 @@ export function useImportPresets() {
   });
 }
 
-export function useMonitorStatus() {
+export function useMonitorStatus(enabled = true) {
   return useQuery({
     queryKey: ["monitor-status"],
     queryFn: () => apiRequest("/api/monitor/status").then((r) => r.data),
+    enabled,
     refetchInterval: 15000,
   });
 }
 
-export function useSystemInfo() {
+export function useSystemInfo(enabled = true) {
   return useQuery({
     queryKey: ["system-info"],
     queryFn: () => apiRequest("/api/system/info").then((r) => r.data),
+    enabled,
     refetchInterval: 15000,
   });
 }
 
-export function useSchemeDetail(schemeId) {
+export function useSchemeDetail(schemeId, enabled = true) {
   return useQuery({
     queryKey: ["scheme-detail", schemeId],
     queryFn: () => apiRequest(`/api/schemes/${schemeId}`).then((r) => r.data),
-    enabled: !!schemeId,
+    enabled: Boolean(enabled && schemeId),
     refetchInterval: 15000,
   });
 }
 
-export function useGlobalSettings() {
+export function useGlobalSettings(enabled = true) {
   return useQuery({
     queryKey: ["global-settings"],
     queryFn: () => apiRequest("/api/global-settings").then((r) => r.data),
-  });
-}
-
-export function useWechatStatus() {
-  return useQuery({
-    queryKey: ["wechat-status"],
-    queryFn: async () => {
-      try {
-        const status = await apiRequest("/api/wechat/status").then((r) => r.data);
-        if (!status?.running) {
-          return { status, account: null, accounts: [], conversations: [] };
-        }
-        const account = status?.account || null;
-        const convUrl = account?.account_id
-          ? `/api/wechat/conversations?account_id=${encodeURIComponent(account.account_id)}`
-          : "/api/wechat/conversations";
-        const conversations = await apiRequest(convUrl).then((r) => r.data || []);
-        const accounts = account ? [account] : [];
-        return { status, account, accounts, conversations };
-      } catch {
-        return { status: null, account: null, accounts: [], conversations: [] };
-      }
-    },
-    refetchInterval: 30000,
-  });
-}
-
-export function useSetConversationRemark() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ conversationId, remark }) =>
-      apiRequest(`/api/wechat/conversations/${conversationId}/remark`, {
-        method: "PUT",
-        body: JSON.stringify({ remark }),
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["wechat-status"] });
-    },
+    enabled,
   });
 }
 
@@ -284,16 +386,6 @@ export function useTestCustomWebhook() {
   });
 }
 
-export function useTestWechat() {
-  return useMutation({
-    mutationFn: (payload) =>
-      apiRequest("/api/test-wechat", {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
-  });
-}
-
 export function useUpdateSettings() {
   const qc = useQueryClient();
   return useMutation({
@@ -305,15 +397,5 @@ export function useUpdateSettings() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["global-settings"] });
     },
-  });
-}
-
-export function useRestartServer() {
-  return useMutation({
-    mutationFn: (port) =>
-      apiRequest("/api/server/restart", {
-        method: "POST",
-        body: JSON.stringify({ port }),
-      }),
   });
 }

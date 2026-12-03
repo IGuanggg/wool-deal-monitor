@@ -6,34 +6,25 @@ services:
     image: baby-wool-monitor:latest
     container_name: baby-wool-monitor
     restart: unless-stopped
+    stop_grace_period: 15s
     ports:
       - "${PORT:-18080}:18080"
     environment:
       - TZ=Asia/Shanghai
       - HOST=0.0.0.0
       - PORT=18080
+      # 单密码访问门禁初始密码（默认 adminadmin；网页修改密码后会加密持久化在 /app/data 中）
+      - ACCESS_PASSWORD=${ACCESS_PASSWORD:-adminadmin}
+      # 如日后遗忘自定义密码，可临时填写下方变量重启一次容器强制重置，用完清空即可
+      - FORCE_RESET_PASSWORD=${FORCE_RESET_PASSWORD:-}
       # 首次空数据库启动时自动导入的预设分类:
-      # baby_trial (默认: 母婴试用装) | all (全部内置5大品类) | none (不自动导入，进网页手动选)
+      # baby_trial (默认: 母婴试用装) | all (全部内置5大品类) | none (不自动导入)
       - INIT_PRESET_CATEGORY=${INIT_PRESET_CATEGORY:-baby_trial}
-      # 并发抓取协程数（建议保持 2~4，避免触发平台频率风控）
       - SMZDM_MONITOR_CONCURRENCY=${SMZDM_MONITOR_CONCURRENCY:-3}
-      # 若将端口直接暴露到公网，建议设置访问令牌保护 API（局域网/NAS 部署留空即可）
-      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:-}
-      # 可选：也可直接通过环境变量注入全局推送配置（亦可在 Web 界面随时配置并持久化到 SQLite）
+      # 可选：通过环境变量注入推送（亦可在 Web 界面随时配置并持久化到 SQLite）
       - MONITOR_BARK_URL=${MONITOR_BARK_URL:-}
       - MONITOR_DINGTALK_WEBHOOK=${MONITOR_DINGTALK_WEBHOOK:-}
       - MONITOR_DINGTALK_SECRET=${MONITOR_DINGTALK_SECRET:-}
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
-
-  # 可选扩展：如果你后续想自建 RSSHub 补充更多电商/社交平台路由，取消下方注释即可联动使用
-  # rsshub:
-  #   image: diygod/rsshub:chromium-bundled
-  #   container_name: wool-rsshub
-  #   restart: unless-stopped
-  #   environment:
-  #     - NODE_ENV=production
-  #     - CACHE_TYPE=memory
-  #   ports:
-  #     - "1200:1200"
