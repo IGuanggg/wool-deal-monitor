@@ -2,9 +2,9 @@ import React, { useState, useMemo, useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Activity, Bell, CheckCircle2, Clock3, ExternalLink, Layers,
+  Activity, Bell, CheckCircle2, CircleDollarSign, Clock3, ExternalLink, Layers,
   ListChecks, Lock, Moon, PackageOpen, Play, Plus, RefreshCw, Search,
-  Settings, ShieldCheck, Smartphone, Sparkles, Sun, Tag, Trash2, Zap,
+  Settings, ShieldCheck, Smartphone, Sparkles, Sun, Tag, Trash2, Wand2, Zap,
 } from "lucide-react";
 
 import {
@@ -12,7 +12,7 @@ import {
   useSchemes, useMonitorStatus, useSystemInfo, useSchemeDetail,
   useCreateScheme, useUpdateScheme, useDeleteScheme, useScanSchemeNow,
   useAddKeyword, useUpdateKeyword, useDeleteKeyword, useRestartScheme,
-  useGlobalSettings,
+  useGlobalSettings, useConvertProductRebate,
 } from "@/helpers/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -36,6 +36,7 @@ import SettingsModal from "@/components/modals/SettingsModal";
 import PresetLibraryModal from "@/components/modals/PresetLibraryModal";
 import NotifyCenterModal from "@/components/modals/NotifyCenterModal";
 import BackupSecurityModal from "@/components/modals/BackupSecurityModal";
+import RebateModal from "@/components/modals/RebateModal";
 
 const SOURCE_LABELS = {
   smzdm: "值得买",
@@ -66,7 +67,7 @@ function isTrue(val, def = false) {
 }
 
 /* ---------- AppSidebar ---------- */
-function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme, onOpenPresets, onOpenBackup }) {
+function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme, onOpenPresets, onOpenRebate, onOpenBackup }) {
   return (
     <Sidebar collapsible="icon" variant="inset">
       <SidebarHeader>
@@ -82,6 +83,9 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
         <div className="flex flex-col gap-1.5 px-2 pt-1 group-data-[collapsible=icon]:hidden">
           <Button variant="secondary" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenPresets}>
             <Layers size={14} /> 内置多品类模板库
+          </Button>
+          <Button variant="outline" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenRebate}>
+            <Wand2 size={14} className="text-amber-500" /> 自购返利 & 在线洗链
           </Button>
           <Button variant="outline" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenBackup}>
             <ShieldCheck size={14} className="text-emerald-500" /> 备份防丢 & 密码设置
@@ -192,20 +196,26 @@ function MetricCard({ label, value, icon: Icon, color, onClick }) {
 }
 
 /* ---------- ProductRow ---------- */
-function ProductRow({ product }) {
+function ProductRow({ product, onConvertRebate, converting }) {
   const srcLabel = SOURCE_LABELS[product.source] || "值得买";
+  const hasRebate = Boolean(product.rebate_converted);
   return (
-    <a
-      href={product.article_url || "#"}
-      target="_blank"
-      rel="noreferrer"
-      className="group/prod flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 no-underline transition-colors hover:bg-muted/40 hover:border-primary/30"
-    >
-      <div className="min-w-0 flex-1">
+    <div className="group/prod flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 transition-colors hover:bg-muted/40 hover:border-primary/30">
+      <a
+        href={product.article_url || "#"}
+        target="_blank"
+        rel="noreferrer"
+        className="min-w-0 flex-1 no-underline"
+      >
         <div className="flex items-center gap-1.5">
           <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
             {srcLabel}
           </Badge>
+          {hasRebate && (
+            <Badge variant="success" className="px-1.5 py-0 text-[10px]">
+              💸 {product.rebate_info || "已走返利"}
+            </Badge>
+          )}
           <strong className="block truncate text-sm group-hover/prod:text-primary transition-colors">
             {product.article_title}
           </strong>
@@ -213,12 +223,35 @@ function ProductRow({ product }) {
         <span className="mt-0.5 block text-xs text-muted-foreground">
           命中: {product.keyword} · {product.article_mall || "精选渠道"} · {product.article_date || ""}
         </span>
-      </div>
+      </a>
       <div className="flex shrink-0 items-center gap-2">
-        <span className="font-bold text-rose-400 text-sm">{stripTags(product.article_price || "见详情")}</span>
-        {product.article_url && <ExternalLink size={14} className="text-muted-foreground group-hover/prod:text-primary transition-colors" />}
+        {!hasRebate && onConvertRebate && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={converting}
+            className="h-6 px-2 text-[11px] text-amber-500 opacity-75 hover:opacity-100"
+            title="剥离原推广尾巴并转为我的返利链接"
+            onClick={(e) => {
+              e.preventDefault();
+              onConvertRebate(product.id);
+            }}
+          >
+            转返利
+          </Button>
+        )}
+        <a
+          href={product.article_url || "#"}
+          target="_blank"
+          rel="noreferrer"
+          className="flex items-center gap-1.5 no-underline"
+        >
+          <span className="font-bold text-rose-400 text-sm">{stripTags(product.article_price || "见详情")}</span>
+          {product.article_url && <ExternalLink size={14} className="text-muted-foreground group-hover/prod:text-primary transition-colors" />}
+        </a>
       </div>
-    </a>
+    </div>
   );
 }
 
@@ -253,6 +286,7 @@ function DetailView({
   selectedRuntime,
   channelSummary,
   scanning,
+  convertingProduct,
   onEdit,
   onToggle,
   onScanNow,
@@ -261,6 +295,7 @@ function DetailView({
   onAddKeyword,
   onEditKeyword,
   onDeleteKeyword,
+  onConvertProductRebate,
   onOpenNotifyTab,
 }) {
   return (
@@ -339,7 +374,12 @@ function DetailView({
           </CardHeader>
           <CardContent className="flex max-h-[420px] flex-col gap-2 overflow-auto pt-0">
             {(detail.recent_products || []).map((product) => (
-              <ProductRow key={product.id} product={product} />
+              <ProductRow
+                key={product.id}
+                product={product}
+                converting={convertingProduct}
+                onConvertRebate={onConvertProductRebate}
+              />
             ))}
             {!detail.recent_products?.length && (
               <div className="flex flex-col items-center gap-2 p-8 text-center text-muted-foreground">
@@ -468,6 +508,8 @@ export default function App() {
   const updateKeywordMut = useUpdateKeyword(selectedId);
   const deleteKeywordMut = useDeleteKeyword(selectedId);
   const restartSchemeMut = useRestartScheme();
+  const convertProdRebateMut = useConvertProductRebate(selectedId);
+  const rebateEnabled = isTrue(globalSettings?.rebate_enabled?.value, false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -630,6 +672,14 @@ export default function App() {
     } catch (e) { toast.error(`重启失败：${e.message}`); }
   }
 
+  async function handleConvertProductRebate(productId) {
+    try {
+      const res = await convertProdRebateMut.mutateAsync(productId);
+      if (res.converted) toast.success(res.message);
+      else toast.info(res.message);
+    } catch (e) { toast.error(`转链失败：${e.message}`); }
+  }
+
   return (
     <SidebarProvider>
       <AppSidebar
@@ -640,6 +690,7 @@ export default function App() {
         onToggle={handleToggleScheme}
         onNewScheme={() => setModal({ type: "scheme", mode: "create" })}
         onOpenPresets={() => setModal({ type: "presets" })}
+        onOpenRebate={() => setModal({ type: "rebate", tab: "washer" })}
         onOpenBackup={() => setModal({ type: "backup", tab: "backup" })}
       />
 
@@ -665,6 +716,17 @@ export default function App() {
               onClick={() => setModal({ type: "presets" })}
             >
               <Layers size={15} /> 品类模板库
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setModal({ type: "rebate", tab: "config" })}
+            >
+              <CircleDollarSign size={15} className="text-amber-500" />
+              返利省钱
+              {rebateEnabled && (
+                <span className="ml-0.5 size-2 rounded-full bg-green-500" title="自动返利转链已开启" />
+              )}
             </Button>
             <Button
               variant={readyChannelCount > 0 ? "outline" : "default"}
@@ -748,6 +810,7 @@ export default function App() {
                 selectedRuntime={selectedRuntime}
                 channelSummary={channelSummary}
                 scanning={scanNowMut.isPending}
+                convertingProduct={convertProdRebateMut.isPending}
                 onEdit={(d) => setModal({ type: "scheme", mode: "edit", data: d })}
                 onToggle={handleToggleScheme}
                 onScanNow={handleScanNow}
@@ -756,6 +819,7 @@ export default function App() {
                 onAddKeyword={() => setModal({ type: "keyword", mode: "create" })}
                 onEditKeyword={(kw) => setModal({ type: "keyword", mode: "edit", data: kw })}
                 onDeleteKeyword={handleDeleteKeyword}
+                onConvertProductRebate={handleConvertProductRebate}
                 onOpenNotifyTab={(tabId) => setModal({ type: "notify", tab: tabId })}
               />
             ) : (
@@ -814,6 +878,12 @@ export default function App() {
         <BackupSecurityModal
           initialTab={modal.tab || "backup"}
           usingDefaultPassword={usingDefaultPassword}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal?.type === "rebate" && (
+        <RebateModal
+          initialTab={modal.tab || "config"}
           onClose={() => setModal(null)}
         />
       )}

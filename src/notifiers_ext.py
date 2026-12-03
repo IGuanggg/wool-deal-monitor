@@ -123,6 +123,7 @@ class BarkNotifier:
         group: str = "好价羊毛监控",
         level: str = "timeSensitive",
         sound: str = "",
+        copy_text: str = "",
     ) -> Tuple[bool, str]:
         endpoints = self.normalize_endpoints(bark_url_or_keys)
         if not endpoints:
@@ -146,6 +147,8 @@ class BarkNotifier:
                 payload["icon"] = icon_url
             if sound:
                 payload["sound"] = sound
+            if copy_text:
+                payload["copy"] = copy_text
 
             try:
                 async with session.post(endpoint, json=payload) as resp:

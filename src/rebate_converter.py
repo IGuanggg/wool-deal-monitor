@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""
+电商链接剥壳还原 & 自购高佣返利转链模块
+工作流：
+1. 剥壳还原 (LinkUnwrapper)：
+   - 从什么值得买 (smzdm.com/p/... 或 go.smzdm.com) / 线报酷 (xianbao.fun/api/v1/article) 中提取底层真实的淘宝/天猫/京东/拼多多链接或淘口令
+   - 对二跳短链 (u.jd.com / 3.cn / s.click.taobao.com / m.tb.cn) 解析 302 Location 或页面内跳转脚本，剥离原爆料人返利尾巴，还原纯净商品链接
+2. 高佣转链 (RebateConverter)：
+   - 支持【京东联盟官方直连】(jd.union.open.promotion.common.get / bysubunionid.get，官方零抽成)
+   - 支持【折淘客聚合 API】(淘宝/天猫/淘口令 + 京东 UnionID 免审转链 + 拼多多)
+   - 支持【订单侠万能高佣 API】(支持猫超/U先隐藏券搜索 + 京东自动配券 + 拼多多)
+   - 支持【自定义转链 API】(可对接好单库、维易、大淘客或自建青龙返利服务)
+   - 转链失败或非返利类平台（如品牌微信小程序）时平滑降级返回原链接，绝不丢单
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
+import re
+import urllib.parse
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+
+# 识别各大电商域名与淘口令正则
+_URL_RE = re.compile(r"https?://[^\s<>\"'()（）【】\[\]]+")
+_TPWD_RE = re.compile(r"([￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧ktr/(][0-9A-Za-z]{8,14}[￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧/)])")
+
+_JD_HOSTS = ("jd.com", "3.cn", "jingxi.com", "jkcsjd.com", "yiyaojd.com")
+_TB_HOSTS = ("taobao.com", "tmall.com", "tmall.hk", "tb.cn", "alibabacloud.com", "95095.com")
+_PDD_HOSTS = ("yangkeduo.com", "pinduoduo.com")
+_VIP_HOSTS = ("vip.com", "vipshop.com")
+
+_SMZDM_GO_RE = re.compile(r"https?://(?:go|link)\.smzdm\.com/[A-Za-z0-9_/\-]+")
+_JS_REDIRECT_RE = [
+    re.compile(r"""(?:hrl|url|jumpUrl|targetUrl|redirectUrl)\s*=\s*['"](https?://[^'"]+)['"]"""),
+    re.compile(r"""location\.(?:href|replace)\(\s*['"](https?://[^'"]+)['"]\s*\)"""),
+    re.compile(r"""location\.href\s*=\s*['"](https?://[^'"]+)['"]"""),
+]
+_JD_SKU_RE = re.compile(r"(?:item\.m?\.?jd\.com/(?:product/)?|sku=|wareId=)(\d{6,16})")
+_TB_ID_RE = re.compile(r"[?&]id=(\d{8,16})")
+
+
+def detect_ecommerce_platform(url_or_text: str) -> str:
+    """识别链接或口令所属平台: jd | taobao | pdd | vip | smzdm | xianbao | unknown"""
+    text = (url_or_text or "").strip()
+    if not text:
+        return "unknown"
+
+    urls = _URL_RE.findall(text)
+    for u in urls:
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if any(host == h or host.endswith("." + h) for h in _JD_HOSTS):
+            return "jd"
+        if any(host == h or host.endswith("." + h) for h in _TB_HOSTS):
+            return "taobao"
+        if any(host == h or host.endswith("." + h) for h in _PDD_HOSTS):
+            return "pdd"
+        if any(host == h or host.endswith("." + h) for h in _VIP_HOSTS):
+            return "vip"
+        if host.endswith("smzdm.com"):
+            return "smzdm"
+        if host.endswith(("xianbao.fun", "ixbk.net", "xianbaoku.net")):
+            return "xianbao"
+
+    if _TPWD_RE.search(text):
+        return "taobao"
+    return "unknown"
+
+
+def extract_clean_jd_item_url(url: str) -> str:
+    """如果能提取出标准京东商品 SKU，还原为纯净 https://item.jd.com/{sku}.html 以剥离他人推广参数。"""
+    match = _JD_SKU_RE.search(url or "")
+    if match:
+        return f"https://item.jd.com/{match.group(1)}.html"
+    return url
+
+
+def extract_taobao_item_id(url: str) -> str:
+    match = _TB_ID_RE.search(url or "")
+    return match.group(1) if match else ""
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _deep_find_first(obj: Any, candidate_keys: Tuple[str, ...]) -> str:
+    """在嵌套字典/列表中按优先级查找第一个非空字符串字段。"""
+    if isinstance(obj, dict):
+        for k in candidate_keys:
+            val = obj.get(k)
+            if isinstance(val, (str, int, float)) and str(val).strip():
+                return str(val).strip()
+        for v in obj.values():
+            found = _deep_find_first(v, candidate_keys)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _deep_find_first(item, candidate_keys)
+            if found:
+                return found
+    return ""
+
+
+class RebateConverter:
+    """集剥壳解链与多平台高佣转链于一体的转换引擎。"""
+
+    MOBILE_UA = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+    )
+
+    def __init__(self) -> None:
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        return self._session
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+    # ==================== 第一阶段：剥壳提取真实电商链接 ====================
+    def _extract_direct_link_from_product_dict(self, product: Dict[str, Any]) -> str:
+        """优先从爬虫原始字段中寻找现成的电商直达链接。"""
+        candidates: List[str] = []
+        redirect_data = product.get("redirect_data")
+        if isinstance(redirect_data, dict):
+            for k in ("link", "link_val", "url", "sub_link"):
+                if redirect_data.get(k):
+                    candidates.append(str(redirect_data[k]))
+        for k in ("article_link", "mall_url", "clean_link", "real_url", "article_url"):
+            if product.get(k):
+                candidates.append(str(product[k]))
+
+        # 先看有没有直接就是电商域名的
+        for c in candidates:
+            plat = detect_ecommerce_platform(c)
+            if plat in {"jd", "taobao", "pdd", "vip"}:
+                return c
+
+        return candidates[0] if candidates else ""
+
+    async def _follow_and_unwrap_redirect(self, url: str, max_hops: int = 4) -> str:
+        """跟随 302 Location 或解析中转页 JS 跳转（如 go.smzdm.com / u.jd.com），还原目标电商 URL。"""
+        current = (url or "").strip()
+        if not current.startswith(("http://", "https://")):
+            return current
+
+        session = await self._get_session()
+        headers = {
+            "User-Agent": self.MOBILE_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+
+        for _ in range(max_hops):
+            # 检查 URL 查询参数里是否直接藏了目标电商链接 (如 ?url=https%3A%2F%2Fitem.jd.com...)
+            parsed = urllib.parse.urlparse(current)
+            qs = urllib.parse.parse_qs(parsed.query)
+            for param_name in ("target", "url", "to", "tu", "3rd_url", "returnurl"):
+                for val in qs.get(param_name, []):
+                    decoded = urllib.parse.unquote(val)
+                    if detect_ecommerce_platform(decoded) in {"jd", "taobao", "pdd", "vip"}:
+                        return decoded
+
+            try:
+                async with session.get(
+                    current,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=8),
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("Location", "").strip()
+                        if loc:
+                            next_url = urllib.parse.urljoin(current, loc)
+                            current = next_url
+                            plat = detect_ecommerce_platform(current)
+                            # 如果已经跳到了明确的京东/淘宝详情页，即可停止
+                            if _JD_SKU_RE.search(current) or _TB_ID_RE.search(current):
+                                return current
+                            continue
+
+                    if resp.status == 200 and "text/html" in (resp.headers.get("Content-Type") or ""):
+                        body = await resp.text(errors="ignore")
+                        body = html.unescape(body[:60_000])
+                        # 1. 如果是值得买文章页 (www.smzdm.com/p/...)，先找 go.smzdm.com 直达链接或直接电商链接
+                        for u in _URL_RE.findall(body):
+                            if detect_ecommerce_platform(u) in {"jd", "taobao", "pdd", "vip"}:
+                                return u
+                        go_match = _SMZDM_GO_RE.search(body)
+                        if go_match and go_match.group(0) != current:
+                            current = go_match.group(0)
+                            continue
+                        # 2. 解析 JS 变量跳转 (如 u.jd.com 的 var hrl='https://...')
+                        jumped = False
+                        for js_re in _JS_REDIRECT_RE:
+                            m = js_re.search(body)
+                            if m and m.group(1) != current:
+                                current = m.group(1)
+                                jumped = True
+                                break
+                        if jumped:
+                            continue
+                    break
+            except Exception as exc:
+                logger.debug("解链跳转换取中断 (%s): %s", current, exc)
+                break
+
+        return current
+
+    async def _extract_from_xianbao_article(
+        self,
+        article_id_or_url: str,
+        xianbao_base_url: str = "https://new.xianbao.fun",
+    ) -> Tuple[str, List[str]]:
+        """调用线报酷 /api/v1/article?id=... 提取线报正文里的全部电商链接和淘口令。"""
+        raw_id = str(article_id_or_url or "").removeprefix("xb_").strip()
+        m = re.search(r"(\d{4,12})", raw_id)
+        if not m:
+            return "", []
+        aid = m.group(1)
+        api_url = f"{xianbao_base_url.rstrip('/')}/api/v1/article"
+        session = await self._get_session()
+        try:
+            async with session.get(
+                api_url,
+                params={"id": aid, "with_html": 1},
+                headers={"User-Agent": "Mozilla/5.0 (compatible; BabyWoolMonitor/2.2)"},
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status != 200:
+                    return "", []
+                payload = await resp.json(content_type=None)
+                data = payload.get("data") if isinstance(payload, dict) else {}
+                if not isinstance(data, dict):
+                    return "", []
+                text_blob = " ".join(
+                    str(data.get(k) or "")
+                    for k in ("content", "html", "body", "yuanwen", "title", "urls")
+                )
+                text_blob = html.unescape(text_blob)
+
+                found_targets: List[str] = []
+                for u in _URL_RE.findall(text_blob):
+                    u_clean = u.rstrip(".,;\"'）】>")
+                    if detect_ecommerce_platform(u_clean) in {"jd", "taobao", "pdd", "vip"}:
+                        if u_clean not in found_targets:
+                            found_targets.append(u_clean)
+
+                for tpwd_match in _TPWD_RE.finditer(text_blob):
+                    tpwd = tpwd_match.group(1)
+                    if tpwd not in found_targets:
+                        found_targets.append(tpwd)
+
+                primary = found_targets[0] if found_targets else ""
+                return primary, found_targets
+        except Exception as exc:
+            logger.debug("读取线报酷正文链接异常 (%s): %s", aid, exc)
+            return "", []
+
+    async def unwrap_product_target(
+        self,
+        product: Dict[str, Any],
+        xianbao_base_url: str = "https://new.xianbao.fun",
+    ) -> Tuple[str, str]:
+        """
+        输入抓取到的商品字典，返回 (电商原始链接或淘口令, 识别出的电商平台 jd/taobao/pdd/vip/unknown)。
+        """
+        source = product.get("source", "smzdm")
+        initial_link = self._extract_direct_link_from_product_dict(product)
+
+        # 线报酷文章：优先调开放详情接口抽正文内的电商链接/淘口令
+        if source == "xianbao" or detect_ecommerce_platform(initial_link) == "xianbao":
+            primary, _all = await self._extract_from_xianbao_article(
+                product.get("article_id") or initial_link,
+                xianbao_base_url=xianbao_base_url,
+            )
+            if primary:
+                initial_link = primary
+
+        # 标题或描述里本身带淘口令
+        if detect_ecommerce_platform(initial_link) not in {"jd", "taobao", "pdd", "vip"}:
+            tpwd_in_title = _TPWD_RE.search(str(product.get("article_title") or ""))
+            if tpwd_in_title:
+                return tpwd_in_title.group(1), "taobao"
+
+        # 对中转短链执行剥壳追踪
+        plat = detect_ecommerce_platform(initial_link)
+        if plat in {"smzdm", "jd", "taobao"} and initial_link.startswith(("http://", "https://")):
+            # 如果是 smzdm 页面或 u.jd.com / 3.cn 等短链，解出底层商品详情页方便干净转链
+            host = (urllib.parse.urlparse(initial_link).hostname or "").lower()
+            needs_unwrap = (
+                plat == "smzdm"
+                or host in {"u.jd.com", "3.cn"}
+                or (plat == "jd" and not _JD_SKU_RE.search(initial_link))
+            )
+            if needs_unwrap:
+                unwrapped = await self._follow_and_unwrap_redirect(initial_link)
+                if unwrapped:
+                    initial_link = unwrapped
+                    plat = detect_ecommerce_platform(initial_link)
+
+        if plat == "jd":
+            initial_link = extract_clean_jd_item_url(initial_link)
+
+        return initial_link, plat
+
+    # ==================== 第二阶段：四大返利引擎转链 ====================
+    @staticmethod
+    def compute_jd_sign(params: Dict[str, Any], app_secret: str) -> str:
+        """计算京东宙斯网关 MD5 大写签名。"""
+        sorted_items = sorted(
+            (k, str(v)) for k, v in params.items() if v is not None and k != "sign"
+        )
+        body = "".join(f"{k}{v}" for k, v in sorted_items)
+        raw = f"{app_secret}{body}{app_secret}"
+        return hashlib.md5(raw.encode("utf-8")).hexdigest().upper()
+
+    async def _convert_via_jd_official(
+        self,
+        material_url: str,
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """京东联盟官方开放平台直连转链（免费无中间商抽成）。"""
+        app_key = (cfg.get("jd_union_app_key") or "").strip()
+        app_secret = (cfg.get("jd_union_app_secret") or "").strip()
+        site_id = (cfg.get("jd_union_site_id") or "").strip()
+        pos_id = (cfg.get("jd_union_position_id") or "").strip()
+        sub_union_id = (cfg.get("jd_union_sub_union_id") or "").strip()
+
+        if not (app_key and app_secret and site_id):
+            return None
+
+        promo_req: Dict[str, Any] = {
+            "materialId": extract_clean_jd_item_url(material_url),
+            "siteId": site_id,
+        }
+        if pos_id.isdigit():
+            promo_req["positionId"] = int(pos_id)
+        if sub_union_id:
+            promo_req["subUnionId"] = sub_union_id
+
+        sys_params: Dict[str, str] = {
+            "method": "jd.union.open.promotion.common.get",
+            "app_key": app_key,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "format": "json",
+            "v": "1.0",
+            "sign_method": "md5",
+            "360buy_param_json": json.dumps({"promotionCodeReq": promo_req}, separators=(",", ":"), ensure_ascii=False),
+        }
+        sys_params["sign"] = self.compute_jd_sign(sys_params, app_secret)
+
+        session = await self._get_session()
+        try:
+            async with session.post("https://api.jd.com/routerjson", data=sys_params) as resp:
+                outer = await resp.json(content_type=None)
+                resp_node = outer.get("jd_union_open_promotion_common_get_responce") or outer.get(
+                    "jd_union_open_promotion_common_get_response"
+                )
+                if not isinstance(resp_node, dict):
+                    return None
+                get_result = resp_node.get("getResult")
+                inner = json.loads(get_result) if isinstance(get_result, str) else get_result
+                if isinstance(inner, dict) and inner.get("code") == 200:
+                    data = inner.get("data") or {}
+                    click_url = data.get("clickURL") or data.get("shortURL") or ""
+                    if click_url:
+                        return {
+                            "rebate_url": click_url,
+                            "tpwd": "",
+                            "commission_rate": "",
+                            "commission_amount": "",
+                            "provider": "京东联盟官方",
+                            "platform": "jd",
+                        }
+                else:
+                    logger.warning("京东联盟官方转链返回非200: %s", inner)
+        except Exception as exc:
+            logger.warning("京东联盟官方转链异常: %s", exc)
+        return None
+
+    async def _convert_via_zhetaoke(
+        self,
+        target: str,
+        platform: str,
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """折淘客聚合高佣转链（淘宝/淘口令 + 京东 UnionID 免审转链）。"""
+        appkey = (cfg.get("zhetaoke_appkey") or "").strip()
+        if not appkey:
+            return None
+
+        session = await self._get_session()
+
+        # 1. 京东转链
+        if platform == "jd":
+            union_id = (cfg.get("jd_union_id") or "").strip()
+            if not union_id:
+                return None
+            params: Dict[str, Any] = {
+                "appkey": appkey,
+                "materialId": extract_clean_jd_item_url(target),
+                "unionId": union_id,
+                "chainType": 2,
+            }
+            pos_id = (cfg.get("jd_union_position_id") or "").strip()
+            if pos_id:
+                params["positionId"] = pos_id
+            try:
+                async with session.post(
+                    "http://api.zhetaoke.com:20000/api/open_jing_union_open_promotion_byunionid_get.ashx",
+                    data=params,
+                ) as resp:
+                    data = await resp.json(content_type=None)
+                    short_url = _deep_find_first(data, ("shortURL", "clickURL", "shortUrl", "url"))
+                    if short_url and short_url.startswith("http"):
+                        return {
+                            "rebate_url": short_url,
+                            "tpwd": "",
+                            "commission_rate": _deep_find_first(data, ("commissionShare", "commission_rate")),
+                            "commission_amount": _deep_find_first(data, ("commission",)),
+                            "provider": "折淘客·京东",
+                            "platform": "jd",
+                        }
+            except Exception as exc:
+                logger.warning("折淘客京东转链异常: %s", exc)
+            return None
+
+        # 2. 淘宝 / 天猫 / 淘口令转链
+        if platform == "taobao":
+            sid = (cfg.get("zhetaoke_sid") or "").strip()
+            pid = (cfg.get("tb_pid") or "").strip()
+            if not (sid and pid):
+                return None
+            relation_id = (cfg.get("tb_relation_id") or "").strip()
+
+            # 若有明确商品 ID 则调 itemid 高佣接口，否则调万能口令/链接转链接口
+            item_id = extract_taobao_item_id(target)
+            if item_id:
+                api_url = "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian.ashx"
+                params = {"appkey": appkey, "sid": sid, "pid": pid, "num_iid": item_id, "signurl": 5}
+            else:
+                api_url = "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian_tkl.ashx"
+                params = {"appkey": appkey, "sid": sid, "pid": pid, "tkl": target, "signurl": 5}
+            if relation_id:
+                params["relation_id"] = relation_id
+
+            try:
+                async with session.get(api_url, params=params) as resp:
+                    data = await resp.json(content_type=None)
+                    short_url = _deep_find_first(
+                        data, ("shorturl", "coupon_click_url", "item_url", "short_url", "url")
+                    )
+                    tpwd = _deep_find_first(data, ("tkl", "tpwd", "model"))
+                    if short_url or tpwd:
+                        return {
+                            "rebate_url": short_url or target,
+                            "tpwd": tpwd,
+                            "commission_rate": _deep_find_first(data, ("max_commission_rate", "tkrate", "commission_rate")),
+                            "commission_amount": _deep_find_first(data, ("tkmoney", "commission")),
+                            "provider": "折淘客·淘宝",
+                            "platform": "taobao",
+                        }
+            except Exception as exc:
+                logger.warning("折淘客淘宝转链异常: %s", exc)
+            return None
+
+        return None
+
+    async def _convert_via_dingdanxia(
+        self,
+        target: str,
+        platform: str,
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """订单侠万能高佣转链（淘宝 + 京东 + 拼多多）。"""
+        apikey = (cfg.get("dingdanxia_apikey") or "").strip()
+        if not apikey:
+            return None
+
+        session = await self._get_session()
+
+        if platform == "taobao":
+            payload: Dict[str, Any] = {
+                "apikey": apikey,
+                "content": target,
+                "extspk": "true",
+                "tpwd": "true",
+            }
+            if (cfg.get("tb_pid") or "").strip():
+                payload["pid"] = cfg["tb_pid"].strip()
+            if (cfg.get("tb_relation_id") or "").strip():
+                payload["relation_id"] = cfg["tb_relation_id"].strip()
+            try:
+                async with session.post("http://api.tbk.dingdanxia.com/tbk/wn_convert", data=payload) as resp:
+                    res = await resp.json(content_type=None)
+                    if isinstance(res, dict) and res.get("code") == 200:
+                        d = res.get("data") or {}
+                        rebate_url = d.get("short_url") or d.get("coupon_click_url") or d.get("item_url") or ""
+                        tpwd = d.get("tpwd") or d.get("long_tpwd") or ""
+                        if rebate_url or tpwd:
+                            return {
+                                "rebate_url": rebate_url or target,
+                                "tpwd": tpwd,
+                                "commission_rate": str(d.get("max_commission_rate") or ""),
+                                "commission_amount": str(d.get("commission") or ""),
+                                "provider": "订单侠·淘宝",
+                                "platform": "taobao",
+                            }
+            except Exception as exc:
+                logger.warning("订单侠淘宝转链异常: %s", exc)
+            return None
+
+        if platform == "jd":
+            payload = {
+                "apikey": apikey,
+                "materialId": extract_clean_jd_item_url(target),
+                "autoSearch": "true",
+            }
+            if (cfg.get("jd_union_id") or "").strip():
+                payload["unionId"] = cfg["jd_union_id"].strip()
+            if (cfg.get("jd_union_position_id") or "").strip():
+                payload["positionId"] = cfg["jd_union_position_id"].strip()
+            try:
+                async with session.post("http://api.tbk.dingdanxia.com/jd/by_unionid_promotion", data=payload) as resp:
+                    res = await resp.json(content_type=None)
+                    if isinstance(res, dict) and res.get("code") == 200:
+                        d = res.get("data") or {}
+                        rebate_url = d.get("shortURL") or d.get("clickURL") or ""
+                        if rebate_url:
+                            return {
+                                "rebate_url": rebate_url,
+                                "tpwd": "",
+                                "commission_rate": str(d.get("commissionShare") or ""),
+                                "commission_amount": "",
+                                "provider": "订单侠·京东",
+                                "platform": "jd",
+                            }
+            except Exception as exc:
+                logger.warning("订单侠京东转链异常: %s", exc)
+            return None
+
+        if platform == "pdd":
+            pdd_pid = (cfg.get("pdd_pid") or "").strip()
+            if not pdd_pid:
+                return None
+            payload = {
+                "apikey": apikey,
+                "source_url": target,
+                "pid": pdd_pid,
+            }
+            try:
+                async with session.post("http://api.tbk.dingdanxia.com/pdd/url_convert", data=payload) as resp:
+                    res = await resp.json(content_type=None)
+                    if isinstance(res, dict) and res.get("code") == 200:
+                        d = res.get("data") or {}
+                        rebate_url = d.get("short_url") or d.get("mobile_short_url") or d.get("url") or ""
+                        if rebate_url:
+                            return {
+                                "rebate_url": rebate_url,
+                                "tpwd": "",
+                                "commission_rate": "",
+                                "commission_amount": "",
+                                "provider": "订单侠·拼多多",
+                                "platform": "pdd",
+                            }
+            except Exception as exc:
+                logger.warning("订单侠拼多多转链异常: %s", exc)
+            return None
+
+        return None
+
+    async def _convert_via_custom_api(
+        self,
+        target: str,
+        platform: str,
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """自定义万能转链 API（对接用户自己的返利机器人、好单库、维易或自建服务）。"""
+        api_url = (cfg.get("custom_rebate_api_url") or "").strip()
+        if not api_url.startswith(("http://", "https://")):
+            return None
+
+        token = (cfg.get("custom_rebate_api_token") or "").strip()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        body_tpl = (cfg.get("custom_rebate_body_template") or "").strip()
+        if body_tpl:
+            rendered = (
+                body_tpl.replace("{url}", target)
+                .replace("{text}", target)
+                .replace("{platform}", platform)
+                .replace("{token}", token)
+            )
+            try:
+                payload = json.loads(rendered)
+            except json.JSONDecodeError:
+                payload = {"url": target, "content": target, "platform": platform}
+        else:
+            payload = {"url": target, "content": target, "platform": platform}
+
+        session = await self._get_session()
+        try:
+            async with session.post(api_url, json=payload, headers=headers) as resp:
+                data = await resp.json(content_type=None)
+                rebate_url = _deep_find_first(
+                    data,
+                    ("rebate_url", "short_url", "shortURL", "click_url", "clickURL", "coupon_click_url", "url"),
+                )
+                tpwd = _deep_find_first(data, ("tpwd", "tkl", "tao_pwd"))
+                if rebate_url or tpwd:
+                    return {
+                        "rebate_url": rebate_url or target,
+                        "tpwd": tpwd,
+                        "commission_rate": _deep_find_first(data, ("commission_rate", "commissionShare", "rate")),
+                        "commission_amount": _deep_find_first(data, ("commission", "commission_amount", "rebate")),
+                        "provider": "自定义转链接口",
+                        "platform": platform,
+                    }
+        except Exception as exc:
+            logger.warning("自定义返利接口请求异常: %s", exc)
+        return None
+
+    async def convert_target(
+        self,
+        raw_target: str,
+        cfg: Dict[str, str],
+        xianbao_base_url: str = "https://new.xianbao.fun",
+    ) -> Dict[str, Any]:
+        """
+        对单条任意链接或淘口令执行「剥壳 + 高佣转链」（供手动洗链工具和自动化通知共用）。
+        """
+        text = (raw_target or "").strip()
+        if not text:
+            return {"converted": False, "original_url": "", "final_url": "", "message": "输入内容为空"}
+
+        # 如果传入的是值得买或线报酷链接，先剥壳
+        plat = detect_ecommerce_platform(text)
+        unwrapped = text
+        if plat == "xianbao":
+            primary, _ = await self._extract_from_xianbao_article(text, xianbao_base_url=xianbao_base_url)
+            if primary:
+                unwrapped = primary
+                plat = detect_ecommerce_platform(unwrapped)
+
+        if plat in {"smzdm", "jd", "taobao"} and unwrapped.startswith(("http://", "https://")):
+            host = (urllib.parse.urlparse(unwrapped).hostname or "").lower()
+            if plat == "smzdm" or host in {"u.jd.com", "3.cn"} or (plat == "jd" and not _JD_SKU_RE.search(unwrapped)):
+                unwrapped = await self._follow_and_unwrap_redirect(unwrapped)
+                plat = detect_ecommerce_platform(unwrapped)
+
+        if plat == "jd":
+            unwrapped = extract_clean_jd_item_url(unwrapped)
+
+        if plat not in {"jd", "taobao", "pdd", "vip"}:
+            return {
+                "converted": False,
+                "platform": plat,
+                "original_url": text,
+                "unwrapped_url": unwrapped,
+                "final_url": unwrapped or text,
+                "tpwd": "",
+                "message": "未能从该链接中提取出京东/淘宝/拼多多商品链接，已保留原链接",
+            }
+
+        # 按优先级尝试已配置的转链通道：
+        # 京东：优先官方联盟直连 -> 订单侠 -> 折淘客 -> 自定义接口
+        # 淘宝/拼多多：订单侠 -> 折淘客 -> 自定义接口
+        result: Optional[Dict[str, Any]] = None
+        if plat == "jd":
+            result = (
+                await self._convert_via_jd_official(unwrapped, cfg)
+                or await self._convert_via_dingdanxia(unwrapped, plat, cfg)
+                or await self._convert_via_zhetaoke(unwrapped, plat, cfg)
+                or await self._convert_via_custom_api(unwrapped, plat, cfg)
+            )
+        else:
+            result = (
+                await self._convert_via_dingdanxia(unwrapped, plat, cfg)
+                or await self._convert_via_zhetaoke(unwrapped, plat, cfg)
+                or await self._convert_via_custom_api(unwrapped, plat, cfg)
+            )
+
+        if result:
+            return {
+                "converted": True,
+                "platform": plat,
+                "provider": result.get("provider", ""),
+                "original_url": text,
+                "unwrapped_url": unwrapped,
+                "final_url": result.get("rebate_url") or unwrapped,
+                "tpwd": result.get("tpwd", ""),
+                "commission_rate": result.get("commission_rate", ""),
+                "commission_amount": result.get("commission_amount", ""),
+                "message": f"已通过【{result.get('provider')}】成功转为你的专属返利链接",
+            }
+
+        return {
+            "converted": False,
+            "platform": plat,
+            "original_url": text,
+            "unwrapped_url": unwrapped,
+            "final_url": unwrapped,
+            "tpwd": "",
+            "message": f"已剥离原推广尾巴还原为纯净 {plat.upper()} 链接，但当前未配置对应平台的返利转链密钥",
+        }
+
+    async def enrich_product_with_rebate(
+        self,
+        product: Dict[str, Any],
+        cfg: Dict[str, str],
+    ) -> Dict[str, Any]:
+        """在推送新品前，将商品链接自动替换为用户的专属返利链接，并记录原爆料地址。"""
+        if not _as_bool(cfg.get("rebate_enabled"), False):
+            return product
+
+        original_source_url = str(product.get("article_url") or "")
+        xianbao_base = cfg.get("xianbao_base_url") or "https://new.xianbao.fun"
+        target, plat = await self.unwrap_product_target(product, xianbao_base_url=xianbao_base)
+        if not target:
+            return product
+
+        conv = await self.convert_target(target, cfg, xianbao_base_url=xianbao_base)
+        product["source_article_url"] = original_source_url
+        if conv.get("final_url") and conv["final_url"].startswith(("http://", "https://")):
+            product["article_url"] = conv["final_url"]
+        product["rebate_converted"] = bool(conv.get("converted"))
+        product["rebate_provider"] = conv.get("provider", "")
+        product["rebate_tpwd"] = conv.get("tpwd", "")
+        product["rebate_rate"] = conv.get("commission_rate", "")
+        product["rebate_amount"] = conv.get("commission_amount", "")
+        return product

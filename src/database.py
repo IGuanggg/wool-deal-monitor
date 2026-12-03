@@ -53,6 +53,23 @@ DEFAULT_GLOBAL_SETTINGS = [
     ("custom_webhook_enabled", "false", "启用自定义小程序后端/云函数 Webhook 回调"),
     ("custom_webhook_url", "", "小程序后端/云函数接收好价数据的 HTTP POST 地址"),
     ("custom_webhook_secret", "", "自定义 Webhook HMAC 签名密钥（可选）"),
+    # 自购高佣返利转链配置
+    ("rebate_enabled", "false", "启用抓取好价自动转为个人返利链接"),
+    ("zhetaoke_appkey", "", "折淘客开放平台 AppKey（支持淘宝/京东聚合转链）"),
+    ("zhetaoke_sid", "", "折淘客淘宝授权账户 SID"),
+    ("dingdanxia_apikey", "", "订单侠开放平台 ApiKey（支持淘宝/京东/拼多多万能转链）"),
+    ("tb_pid", "", "淘宝联盟三段式推广位 PID (mm_xxx_xxx_xxx)"),
+    ("tb_relation_id", "", "淘宝联盟渠道关系 ID（可选）"),
+    ("jd_union_id", "", "京东联盟数字 UnionID（供折淘客/订单侠免审转链）"),
+    ("jd_union_position_id", "", "京东联盟推广位 ID（可选）"),
+    ("pdd_pid", "", "拼多多多多进宝推广位 PID（可选）"),
+    ("jd_union_app_key", "", "京东联盟官方开放平台 AppKey（官方直连零抽成）"),
+    ("jd_union_app_secret", "", "京东联盟官方开放平台 AppSecret"),
+    ("jd_union_site_id", "", "京东联盟备案网站/APP ID (siteId)"),
+    ("jd_union_sub_union_id", "", "京东联盟自定义 subUnionId（可选）"),
+    ("custom_rebate_api_url", "", "自定义万能转链 API 地址（可选）"),
+    ("custom_rebate_api_token", "", "自定义转链 API Bearer Token（可选）"),
+    ("custom_rebate_body_template", "", "自定义转链 JSON 请求体模板（可选）"),
 ]
 
 
@@ -162,6 +179,8 @@ class DatabaseManager:
             ''')
             self._ensure_columns(cursor, "product_history", {
                 "source": "TEXT DEFAULT 'smzdm'",
+                "rebate_converted": "BOOLEAN DEFAULT 0",
+                "rebate_info": "TEXT DEFAULT ''",
             })
 
             # 通知记录表
@@ -461,6 +480,15 @@ class DatabaseManager:
             ''', (scheme_id, limit))
             return [dict(row) for row in cursor.fetchall()]
 
+    def get_product(self, product_id: int) -> Optional[Dict]:
+        """获取单条历史商品记录"""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM product_history WHERE id = ?", (product_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
     def has_keyword_history(self, keyword_id: int) -> bool:
         """检查关键词是否已有商品历史。"""
         with self.connect() as conn:
@@ -473,6 +501,43 @@ class DatabaseManager:
         with self.connect() as conn:
             cursor = conn.cursor()
             cursor.execute("UPDATE product_history SET is_notified = 1 WHERE id = ?", (product_id,))
+            return cursor.rowcount > 0
+
+    def update_product_rebate(
+        self,
+        product_id: int,
+        final_url: str,
+        rebate_converted: bool,
+        rebate_info: str = "",
+        updated_raw_data: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """更新商品的个人返利链接及佣金摘要，使 Web 面板点击商品也直接走个人返利。"""
+        with self.connect() as conn:
+            cursor = conn.cursor()
+            if updated_raw_data is not None:
+                cursor.execute(
+                    """
+                    UPDATE product_history
+                    SET article_url = ?, rebate_converted = ?, rebate_info = ?, raw_data = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        final_url,
+                        int(bool(rebate_converted)),
+                        rebate_info,
+                        json.dumps(updated_raw_data, ensure_ascii=False),
+                        product_id,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE product_history
+                    SET article_url = ?, rebate_converted = ?, rebate_info = ?
+                    WHERE id = ?
+                    """,
+                    (final_url, int(bool(rebate_converted)), rebate_info, product_id),
+                )
             return cursor.rowcount > 0
 
     # 通知记录管理

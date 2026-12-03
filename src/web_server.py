@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import logging
 import os
 import sqlite3
@@ -30,6 +31,7 @@ from .notifiers_ext import (
     WeChatCloudAPINotifier,
 )
 from .presets import DEAL_PRESETS, PRESET_CATEGORIES
+from .rebate_converter import RebateConverter
 from .wechat_bridge_manager import WeChatBridgeManager
 from .wxpusher_notifier import WxPusherNotifier
 
@@ -213,6 +215,11 @@ class TestWxMiniRequest(BaseModel):
 class TestCustomWebhookRequest(BaseModel):
     webhook_url: str
     secret: str = ""
+
+
+class RebateConvertRequest(BaseModel):
+    text: str
+    override_config: Optional[Dict[str, Any]] = None
 
 
 class TestWeChatRequest(BaseModel):
@@ -911,6 +918,74 @@ async def test_custom_webhook(request: TestCustomWebhookRequest):
         return {"success": ok, "message": msg}
     finally:
         await wh.close()
+
+
+# ==================== 自购高佣返利转链 & 手动洗链 API ====================
+@app.post("/api/rebate/convert")
+async def convert_rebate_link(req: RebateConvertRequest):
+    raw_settings = db.get_global_settings()
+    cfg = {k: str(v.get("value") or "") for k, v in raw_settings.items()}
+    if req.override_config:
+        for k, v in req.override_config.items():
+            if v is not None:
+                cfg[k] = str(v)
+
+    converter = RebateConverter()
+    try:
+        res = await converter.convert_target(
+            req.text.strip(),
+            cfg,
+            xianbao_base_url=cfg.get("xianbao_base_url") or "https://new.xianbao.fun",
+        )
+        return {"success": True, "message": res.get("message", ""), "data": res}
+    finally:
+        await converter.close()
+
+
+@app.post("/api/products/{product_id}/convert-rebate")
+async def convert_existing_product_rebate(product_id: int):
+    row = db.get_product(product_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="商品记录不存在")
+
+    raw_settings = db.get_global_settings()
+    cfg = {k: str(v.get("value") or "") for k, v in raw_settings.items()}
+    cfg["rebate_enabled"] = "true"
+
+    try:
+        product_dict = json.loads(row.get("raw_data") or "{}")
+    except Exception:
+        product_dict = {}
+    if not product_dict.get("article_url"):
+        product_dict["article_url"] = row.get("article_url", "")
+    if not product_dict.get("article_id"):
+        product_dict["article_id"] = row.get("article_id", "")
+    if not product_dict.get("source"):
+        product_dict["source"] = row.get("source", "smzdm")
+
+    converter = RebateConverter()
+    try:
+        await converter.enrich_product_with_rebate(product_dict, cfg)
+        summary = monitor._build_rebate_summary(product_dict)
+        db.update_product_rebate(
+            product_id=product_id,
+            final_url=str(product_dict.get("article_url") or row.get("article_url") or ""),
+            rebate_converted=bool(product_dict.get("rebate_converted")),
+            rebate_info=summary,
+            updated_raw_data=product_dict,
+        )
+        return {
+            "success": True,
+            "converted": bool(product_dict.get("rebate_converted")),
+            "message": f"转链成功 ({summary})" if product_dict.get("rebate_converted") else "未匹配到可用返利通道或非返利链接，已尝试剥离推广尾巴",
+            "data": {
+                "final_url": product_dict.get("article_url"),
+                "tpwd": product_dict.get("rebate_tpwd", ""),
+                "rebate_info": summary,
+            },
+        }
+    finally:
+        await converter.close()
 
 
 # ==================== 兼容原版微信桥接 API ====================
