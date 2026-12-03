@@ -41,13 +41,15 @@ import RebateModal from "@/components/modals/RebateModal";
 const SOURCE_LABELS = {
   smzdm: "值得买",
   xianbao: "线报酷",
+  hxm5: "线报屋",
   rss: "RSS源",
 };
 
 const SCOPE_LABELS = {
-  all: "双源",
+  all: "三源",
   smzdm: "值得买",
   xianbao: "线报源",
+  hxm5: "线报屋",
 };
 
 function moneyRange(keyword) {
@@ -167,7 +169,7 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
           </span>
           <span className="flex items-center gap-1">
             <Clock3 size={14} />
-            双源聚合
+            三源聚合
           </span>
         </div>
       </SidebarFooter>
@@ -257,7 +259,7 @@ function ProductRow({ product, onConvertRebate, converting }) {
 
 /* ---------- KeywordRow ---------- */
 function KeywordRow({ keyword, onEdit, onDelete }) {
-  const scopeLabel = SCOPE_LABELS[keyword.source_scope || "all"] || "双源";
+  const scopeLabel = SCOPE_LABELS[keyword.source_scope || "all"] || "三源";
   return (
     <div className="group/kw flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 transition-colors hover:bg-muted/40">
       <div className="min-w-0 flex-1">
@@ -310,7 +312,7 @@ function DetailView({
               </Badge>
               {selectedRuntime?.is_running && (
                 <span className="flex items-center gap-1 text-xs text-green-500">
-                  <Zap size={12} /> 实时双源轮询
+                  <Zap size={12} /> 实时三源轮询
                 </span>
               )}
             </div>
@@ -436,7 +438,7 @@ function WelcomeView({ onNewScheme, onOpenPresets }) {
       <div className="flex flex-col gap-2">
         <h2 className="text-2xl font-bold">开始监控母婴试用与多品类好价</h2>
         <p className="max-w-lg text-sm text-muted-foreground">
-          支持「什么值得买 + 线报酷开放流 + 自定义 RSS」双源聚合监控，秒推 Bark、钉钉、微信公众号与小程序。
+          支持「什么值得买 + 线报酷 + 线报屋推送 + 自定义 RSS」三源聚合监控，秒推 Bark、钉钉、微信公众号与小程序。
         </p>
       </div>
       <div className="flex flex-wrap justify-center gap-3">
