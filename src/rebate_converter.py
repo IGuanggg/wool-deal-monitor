@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
@@ -748,3 +749,567 @@ class RebateConverter:
         product["rebate_rate"] = conv.get("commission_rate", "")
         product["rebate_amount"] = conv.get("commission_amount", "")
         return product
+
+    # ==================== 第三阶段：返利配置格式校验 + 在线接口体检 ====================
+    DEFAULT_TEST_JD_URL = "https://item.jd.com/100012043978.html"
+    DEFAULT_TEST_TB_ITEM_ID = "520813250866"
+
+    @staticmethod
+    def validate_config_format(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """静态检查返利推广位格式、组合必填依赖与自定义 JSON 模板合法性。"""
+        checks: List[Dict[str, Any]] = []
+        val = lambda k: str(cfg.get(k) or "").strip()
+
+        tb_pid = val("tb_pid")
+        jd_union_id = val("jd_union_id")
+        jd_pos_id = val("jd_union_position_id")
+        pdd_pid = val("pdd_pid")
+
+        ztk_key = val("zhetaoke_appkey")
+        ztk_sid = val("zhetaoke_sid")
+        ddx_key = val("dingdanxia_apikey")
+
+        jd_app_key = val("jd_union_app_key")
+        jd_app_secret = val("jd_union_app_secret")
+        jd_site_id = val("jd_union_site_id")
+
+        custom_url = val("custom_rebate_api_url")
+        custom_tpl = val("custom_rebate_body_template")
+
+        # 1. 淘宝 PID 格式校验
+        if tb_pid:
+            if re.fullmatch(r"mm_\d+_\d+_\d+", tb_pid):
+                checks.append({
+                    "id": "format_tb_pid",
+                    "name": "淘宝联盟 PID 格式",
+                    "category": "format",
+                    "status": "ok",
+                    "message": f"三段式 PID 格式正确 ({tb_pid[:16]}...)",
+                })
+            else:
+                checks.append({
+                    "id": "format_tb_pid",
+                    "name": "淘宝联盟 PID 格式",
+                    "category": "format",
+                    "status": "error",
+                    "message": "格式有误！淘宝 PID 应为三段式 mm_数字_数字_数字（例如 mm_123456_7890_1111），请勿只填最后一段推广位 ID 或包含空格。",
+                })
+
+        # 2. 京东数字 UnionID 格式校验
+        if jd_union_id:
+            if re.fullmatch(r"\d{5,20}", jd_union_id):
+                checks.append({
+                    "id": "format_jd_union_id",
+                    "name": "京东联盟数字 UnionID",
+                    "category": "format",
+                    "status": "ok",
+                    "message": f"纯数字格式正确 ({jd_union_id})",
+                })
+            else:
+                checks.append({
+                    "id": "format_jd_union_id",
+                    "name": "京东联盟数字 UnionID",
+                    "category": "format",
+                    "status": "error",
+                    "message": "格式有误！京东 UnionID 应为纯数字（在京粉 App「我的」或 union.jd.com 个人中心查看），不能含字母或空格。",
+                })
+
+        # 3. 京东推广位 ID 格式校验
+        if jd_pos_id and not re.fullmatch(r"\d+", jd_pos_id):
+            checks.append({
+                "id": "format_jd_pos_id",
+                "name": "京东子推广位 positionId",
+                "category": "format",
+                "status": "error",
+                "message": "格式有误！positionId 必须是纯数字，若不确定请直接留空。",
+            })
+
+        # 4. 拼多多 PID 格式校验
+        if pdd_pid:
+            if re.fullmatch(r"\d+_\d+", pdd_pid):
+                checks.append({
+                    "id": "format_pdd_pid",
+                    "name": "拼多多推广位 PID",
+                    "category": "format",
+                    "status": "ok",
+                    "message": f"格式正确 ({pdd_pid})",
+                })
+            else:
+                checks.append({
+                    "id": "format_pdd_pid",
+                    "name": "拼多多推广位 PID",
+                    "category": "format",
+                    "status": "error",
+                    "message": "格式有误！拼多多推广位 PID 通常为「数字_数字」（例如 8735184_70977074）。",
+                })
+
+        # 5. 折淘客组合完整度检查
+        if ztk_key:
+            if tb_pid and not ztk_sid:
+                checks.append({
+                    "id": "combo_zhetaoke_tb",
+                    "name": "折淘客 · 淘宝依赖项",
+                    "category": "format",
+                    "status": "warning",
+                    "message": "已填折淘客 AppKey 和淘宝 PID，但缺少「折淘客淘宝授权 SID」——淘宝链接将无法走折淘客转链（京东不受影响）。",
+                })
+            elif ztk_sid and not tb_pid:
+                checks.append({
+                    "id": "combo_zhetaoke_tb",
+                    "name": "折淘客 · 淘宝依赖项",
+                    "category": "format",
+                    "status": "error",
+                    "message": "已填折淘客 SID，但未填「淘宝联盟三段式 PID」，无法生成淘宝返利链接。",
+                })
+            if not jd_union_id and not (ztk_sid and tb_pid):
+                checks.append({
+                    "id": "combo_zhetaoke_any",
+                    "name": "折淘客配置完整度",
+                    "category": "format",
+                    "status": "error",
+                    "message": "只填了折淘客 AppKey，请至少再填「京东 UnionID」或「淘宝 SID + 淘宝 PID」之一。",
+                })
+        elif ztk_sid:
+            checks.append({
+                "id": "combo_zhetaoke_key",
+                "name": "折淘客 AppKey 缺失",
+                "category": "format",
+                "status": "error",
+                "message": "填了折淘客 SID，但忘记填写「折淘客 AppKey」。",
+            })
+
+        # 6. 京东官方直连三件套完整度检查
+        jd_official_fields = [jd_app_key, jd_app_secret, jd_site_id]
+        if any(jd_official_fields) and not all(jd_official_fields):
+            missing = []
+            if not jd_app_key:
+                missing.append("AppKey")
+            if not jd_app_secret:
+                missing.append("AppSecret")
+            if not jd_site_id:
+                missing.append("备案网站/APP ID (siteId)")
+            checks.append({
+                "id": "combo_jd_official",
+                "name": "京东联盟官方直连完整度",
+                "category": "format",
+                "status": "error",
+                "message": f"配置不完整，还缺少：{'、'.join(missing)}。",
+            })
+
+        # 7. 自定义转链接口格式校验
+        if custom_url:
+            if not custom_url.startswith(("http://", "https://")):
+                checks.append({
+                    "id": "format_custom_url",
+                    "name": "自定义转链接口 URL",
+                    "category": "format",
+                    "status": "error",
+                    "message": "URL 必须以 http:// 或 https:// 开头。",
+                })
+            if custom_tpl:
+                sample = (
+                    custom_tpl.replace("{url}", "https://item.jd.com/100012043978.html")
+                    .replace("{text}", "test")
+                    .replace("{platform}", "jd")
+                    .replace("{token}", "tok")
+                )
+                try:
+                    json.loads(sample)
+                    checks.append({
+                        "id": "format_custom_tpl",
+                        "name": "自定义 JSON 请求体模板",
+                        "category": "format",
+                        "status": "ok",
+                        "message": "JSON 模板语法校验通过。",
+                    })
+                except json.JSONDecodeError as exc:
+                    checks.append({
+                        "id": "format_custom_tpl",
+                        "name": "自定义 JSON 请求体模板",
+                        "category": "format",
+                        "status": "error",
+                        "message": f"JSON 语法有误，请检查双引号与逗号：{exc}",
+                    })
+
+        # 8. 没有任何通道配置时的提示
+        has_any_provider = bool(
+            ztk_key or ddx_key or all(jd_official_fields) or custom_url
+        )
+        if not has_any_provider:
+            checks.append({
+                "id": "no_provider",
+                "name": "返利转链通道",
+                "category": "format",
+                "status": "error",
+                "message": "尚未填写任何转链平台密钥（折淘客 / 订单侠 / 京东联盟官方 / 自定义接口至少配一个才能转链）。",
+            })
+        elif not _as_bool(cfg.get("rebate_enabled"), False):
+            checks.append({
+                "id": "master_switch_off",
+                "name": "自动转链总开关",
+                "category": "format",
+                "status": "warning",
+                "message": "顶部「开启抓取新品自动走我的返利」总开关目前为关闭状态，测试通过后记得打开并点击保存！",
+            })
+
+        return checks
+
+    async def _probe_jd_official(self, cfg: Dict[str, str], test_jd_url: str) -> Dict[str, Any]:
+        app_key = (cfg.get("jd_union_app_key") or "").strip()
+        app_secret = (cfg.get("jd_union_app_secret") or "").strip()
+        site_id = (cfg.get("jd_union_site_id") or "").strip()
+        pos_id = (cfg.get("jd_union_position_id") or "").strip()
+        sub_union_id = (cfg.get("jd_union_sub_union_id") or "").strip()
+
+        promo_req: Dict[str, Any] = {
+            "materialId": extract_clean_jd_item_url(test_jd_url),
+            "siteId": site_id,
+        }
+        if pos_id.isdigit():
+            promo_req["positionId"] = int(pos_id)
+        if sub_union_id:
+            promo_req["subUnionId"] = sub_union_id
+
+        sys_params: Dict[str, str] = {
+            "method": "jd.union.open.promotion.common.get",
+            "app_key": app_key,
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "format": "json",
+            "v": "1.0",
+            "sign_method": "md5",
+            "360buy_param_json": json.dumps({"promotionCodeReq": promo_req}, separators=(",", ":"), ensure_ascii=False),
+        }
+        sys_params["sign"] = self.compute_jd_sign(sys_params, app_secret)
+
+        session = await self._get_session()
+        try:
+            async with session.post(
+                "https://api.jd.com/routerjson",
+                data=sys_params,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                outer = await resp.json(content_type=None)
+                if not isinstance(outer, dict):
+                    return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"网关返回异常 (HTTP {resp.status})"}
+                if "error_response" in outer:
+                    err = outer["error_response"]
+                    zh = err.get("zh_desc") or err.get("en_desc") or str(err)
+                    return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"京东网关拒签：{zh}（请核对 AppKey / AppSecret / 接口权限）"}
+                resp_node = outer.get("jd_union_open_promotion_common_get_responce") or outer.get("jd_union_open_promotion_common_get_response") or {}
+                get_result = resp_node.get("getResult")
+                inner = json.loads(get_result) if isinstance(get_result, str) else (get_result or {})
+                if isinstance(inner, dict) and inner.get("code") == 200:
+                    click_url = (inner.get("data") or {}).get("clickURL") or (inner.get("data") or {}).get("shortURL") or ""
+                    if click_url:
+                        return {
+                            "id": "live_jd_official",
+                            "name": "京东联盟官方直连实测",
+                            "category": "live",
+                            "status": "ok",
+                            "message": "鉴权与实时转链通过！已成功生成官方京粉推广链接。",
+                            "sample_url": click_url,
+                        }
+                msg = inner.get("message") if isinstance(inner, dict) else str(outer)[:140]
+                return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"京东接口返回失败：{msg}"}
+        except Exception as exc:
+            return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"网络请求失败：{exc}"}
+
+    async def _probe_zhetaoke_jd(self, cfg: Dict[str, str], test_jd_url: str) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "appkey": (cfg.get("zhetaoke_appkey") or "").strip(),
+            "materialId": extract_clean_jd_item_url(test_jd_url),
+            "unionId": (cfg.get("jd_union_id") or "").strip(),
+            "chainType": 2,
+        }
+        pos_id = (cfg.get("jd_union_position_id") or "").strip()
+        if pos_id:
+            params["positionId"] = pos_id
+
+        session = await self._get_session()
+        try:
+            async with session.post(
+                "http://api.zhetaoke.com:20000/api/open_jing_union_open_promotion_byunionid_get.ashx",
+                data=params,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                short_url = _deep_find_first(data, ("shortURL", "clickURL", "shortUrl", "url"))
+                if short_url and short_url.startswith("http"):
+                    return {
+                        "id": "live_zhetaoke_jd",
+                        "name": "折淘客 · 京东在线实测",
+                        "category": "live",
+                        "status": "ok",
+                        "message": "密钥与 UnionID 校验通过！已成功生成京粉返利短链。",
+                        "sample_url": short_url,
+                    }
+                err_msg = _deep_find_first(data, ("message", "msg", "content", "error_msg")) or str(data)[:140]
+                return {"id": "live_zhetaoke_jd", "name": "折淘客 · 京东在线实测", "category": "live", "status": "error", "message": f"折淘客返回失败：{err_msg}"}
+        except Exception as exc:
+            return {"id": "live_zhetaoke_jd", "name": "折淘客 · 京东在线实测", "category": "live", "status": "error", "message": f"请求折淘客失败：{exc}"}
+
+    async def _probe_zhetaoke_tb(self, cfg: Dict[str, str], test_tb_target: str) -> Dict[str, Any]:
+        appkey = (cfg.get("zhetaoke_appkey") or "").strip()
+        sid = (cfg.get("zhetaoke_sid") or "").strip()
+        pid = (cfg.get("tb_pid") or "").strip()
+        item_id = extract_taobao_item_id(test_tb_target) or (
+            test_tb_target if re.fullmatch(r"\d{8,16}", test_tb_target) else self.DEFAULT_TEST_TB_ITEM_ID
+        )
+        params: Dict[str, Any] = {
+            "appkey": appkey,
+            "sid": sid,
+            "pid": pid,
+            "num_iid": item_id,
+            "signurl": 5,
+        }
+        if (cfg.get("tb_relation_id") or "").strip():
+            params["relation_id"] = cfg["tb_relation_id"].strip()
+
+        session = await self._get_session()
+        try:
+            async with session.get(
+                "https://api.zhetaoke.com:10001/api/open_gaoyongzhuanlian.ashx",
+                params=params,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                short_url = _deep_find_first(data, ("shorturl", "coupon_click_url", "item_url", "short_url"))
+                tpwd = _deep_find_first(data, ("tkl", "tpwd"))
+                if short_url or tpwd:
+                    return {
+                        "id": "live_zhetaoke_tb",
+                        "name": "折淘客 · 淘宝在线实测",
+                        "category": "live",
+                        "status": "ok",
+                        "message": f"AppKey / SID / PID 全部通过！{f'已生成淘口令 {tpwd}' if tpwd else '已生成高佣链接'}",
+                        "sample_url": short_url,
+                    }
+                err_msg = _deep_find_first(data, ("msg", "message", "sub_msg", "content")) or str(data)[:160]
+                # 区分“示例商品下架/无计划（鉴权其实通过）”与“AppKey/SID/PID 无效”
+                if any(k in err_msg for k in ("下架", "未加入", "不存在商品", "无佣金", "item not found")):
+                    return {
+                        "id": "live_zhetaoke_tb",
+                        "name": "折淘客 · 淘宝在线实测",
+                        "category": "live",
+                        "status": "warning",
+                        "message": f"接口鉴权已连通，但默认测试商品暂不可推广（{err_msg}），建议在「在线手动洗链」贴一个当前在售淘宝链接复测。",
+                    }
+                return {"id": "live_zhetaoke_tb", "name": "折淘客 · 淘宝在线实测", "category": "live", "status": "error", "message": f"折淘客淘宝校验失败：{err_msg}"}
+        except Exception as exc:
+            return {"id": "live_zhetaoke_tb", "name": "折淘客 · 淘宝在线实测", "category": "live", "status": "error", "message": f"请求折淘客失败：{exc}"}
+
+    async def _probe_dingdanxia(self, cfg: Dict[str, str], test_jd_url: str, test_tb_target: str) -> List[Dict[str, Any]]:
+        apikey = (cfg.get("dingdanxia_apikey") or "").strip()
+        session = await self._get_session()
+        results: List[Dict[str, Any]] = []
+
+        # 实测订单侠淘宝（若填了 tb_pid 或未填任何特定 ID 时默认测试淘宝接口鉴权）
+        tb_pid = (cfg.get("tb_pid") or "").strip()
+        jd_uid = (cfg.get("jd_union_id") or "").strip()
+        if tb_pid or not jd_uid:
+            payload: Dict[str, Any] = {
+                "apikey": apikey,
+                "content": test_tb_target or self.DEFAULT_TEST_TB_ITEM_ID,
+                "tpwd": "true",
+            }
+            if tb_pid:
+                payload["pid"] = tb_pid
+            try:
+                async with session.post(
+                    "http://api.tbk.dingdanxia.com/tbk/wn_convert",
+                    data=payload,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    res = await resp.json(content_type=None)
+                    if isinstance(res, dict) and res.get("code") == 200:
+                        d = res.get("data") or {}
+                        u = d.get("short_url") or d.get("coupon_click_url") or ""
+                        results.append({
+                            "id": "live_ddx_tb",
+                            "name": "订单侠 · 淘宝万能转链实测",
+                            "category": "live",
+                            "status": "ok",
+                            "message": "订单侠 ApiKey 与淘宝授权校验通过！",
+                            "sample_url": u,
+                        })
+                    else:
+                        msg = (res.get("msg") if isinstance(res, dict) else str(res)) or "未知错误"
+                        status = "warning" if any(k in msg for k in ("下架", "未加入", "无推广")) else "error"
+                        results.append({
+                            "id": "live_ddx_tb",
+                            "name": "订单侠 · 淘宝万能转链实测",
+                            "category": "live",
+                            "status": status,
+                            "message": f"订单侠返回：{msg}",
+                        })
+            except Exception as exc:
+                results.append({"id": "live_ddx_tb", "name": "订单侠 · 淘宝万能转链实测", "category": "live", "status": "error", "message": f"网络请求失败：{exc}"})
+
+        if jd_uid:
+            payload = {
+                "apikey": apikey,
+                "materialId": extract_clean_jd_item_url(test_jd_url),
+                "unionId": jd_uid,
+                "autoSearch": "true",
+            }
+            try:
+                async with session.post(
+                    "http://api.tbk.dingdanxia.com/jd/by_unionid_promotion",
+                    data=payload,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    res = await resp.json(content_type=None)
+                    if isinstance(res, dict) and res.get("code") == 200:
+                        d = res.get("data") or {}
+                        u = d.get("shortURL") or d.get("clickURL") or ""
+                        results.append({
+                            "id": "live_ddx_jd",
+                            "name": "订单侠 · 京东转链实测",
+                            "category": "live",
+                            "status": "ok",
+                            "message": "订单侠京东转链测试通过！",
+                            "sample_url": u,
+                        })
+                    else:
+                        msg = (res.get("msg") if isinstance(res, dict) else str(res)) or "未知错误"
+                        results.append({
+                            "id": "live_ddx_jd",
+                            "name": "订单侠 · 京东转链实测",
+                            "category": "live",
+                            "status": "error",
+                            "message": f"订单侠京东返回失败：{msg}",
+                        })
+            except Exception as exc:
+                results.append({"id": "live_ddx_jd", "name": "订单侠 · 京东转链实测", "category": "live", "status": "error", "message": f"网络请求失败：{exc}"})
+
+        return results
+
+    async def _probe_custom_api(self, cfg: Dict[str, str], test_jd_url: str) -> Dict[str, Any]:
+        api_url = (cfg.get("custom_rebate_api_url") or "").strip()
+        token = (cfg.get("custom_rebate_api_token") or "").strip()
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        body_tpl = (cfg.get("custom_rebate_body_template") or "").strip()
+        if body_tpl:
+            rendered = (
+                body_tpl.replace("{url}", test_jd_url)
+                .replace("{text}", test_jd_url)
+                .replace("{platform}", "jd")
+                .replace("{token}", token)
+            )
+            try:
+                payload = json.loads(rendered)
+            except json.JSONDecodeError as exc:
+                return {"id": "live_custom_api", "name": "自定义转链接口实测", "category": "live", "status": "error", "message": f"请求体 JSON 无效：{exc}"}
+        else:
+            payload = {"url": test_jd_url, "content": test_jd_url, "platform": "jd"}
+
+        session = await self._get_session()
+        try:
+            async with session.post(
+                api_url,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                raw_text = await resp.text(errors="ignore")
+                if not (200 <= resp.status < 300):
+                    return {"id": "live_custom_api", "name": "自定义转链接口实测", "category": "live", "status": "error", "message": f"HTTP {resp.status}：{raw_text[:140]}"}
+                try:
+                    data = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    return {"id": "live_custom_api", "name": "自定义转链接口实测", "category": "live", "status": "error", "message": f"接口未返回有效 JSON：{raw_text[:120]}"}
+                rebate_url = _deep_find_first(data, ("rebate_url", "short_url", "shortURL", "click_url", "clickURL", "coupon_click_url", "url"))
+                tpwd = _deep_find_first(data, ("tpwd", "tkl", "tao_pwd"))
+                if rebate_url or tpwd:
+                    return {
+                        "id": "live_custom_api",
+                        "name": "自定义转链接口实测",
+                        "category": "live",
+                        "status": "ok",
+                        "message": "自定义接口连通并成功解析出转链结果！",
+                        "sample_url": rebate_url,
+                    }
+                return {
+                    "id": "live_custom_api",
+                    "name": "自定义转链接口实测",
+                    "category": "live",
+                    "status": "error",
+                    "message": f"接口返回 200 但未找到 url/short_url/tpwd 字段，原始响应：{raw_text[:140]}",
+                }
+        except Exception as exc:
+            return {"id": "live_custom_api", "name": "自定义转链接口实测", "category": "live", "status": "error", "message": f"连接自定义接口失败：{exc}"}
+
+    async def diagnose_config(
+        self,
+        cfg: Dict[str, Any],
+        test_jd_url: str = "",
+        test_tb_target: str = "",
+        run_live_probes: bool = True,
+    ) -> Dict[str, Any]:
+        """执行返利配置全套体检：本地格式校验 + 并发在线接口实测。"""
+        str_cfg = {k: str(v or "") for k, v in cfg.items()}
+        checks = self.validate_config_format(str_cfg)
+
+        jd_sample = (test_jd_url or "").strip() or self.DEFAULT_TEST_JD_URL
+        tb_sample = (test_tb_target or "").strip() or self.DEFAULT_TEST_TB_ITEM_ID
+
+        if run_live_probes:
+            probe_tasks = []
+            # 1. 京东联盟官方直连
+            if all((str_cfg.get(k) or "").strip() for k in ("jd_union_app_key", "jd_union_app_secret", "jd_union_site_id")):
+                probe_tasks.append(self._probe_jd_official(str_cfg, jd_sample))
+            # 2. 折淘客 · 京东
+            if (str_cfg.get("zhetaoke_appkey") or "").strip() and re.fullmatch(r"\d{5,20}", (str_cfg.get("jd_union_id") or "").strip()):
+                probe_tasks.append(self._probe_zhetaoke_jd(str_cfg, jd_sample))
+            # 3. 折淘客 · 淘宝
+            if (
+                (str_cfg.get("zhetaoke_appkey") or "").strip()
+                and (str_cfg.get("zhetaoke_sid") or "").strip()
+                and re.fullmatch(r"mm_\d+_\d+_\d+", (str_cfg.get("tb_pid") or "").strip())
+            ):
+                probe_tasks.append(self._probe_zhetaoke_tb(str_cfg, tb_sample))
+            # 4. 订单侠
+            if (str_cfg.get("dingdanxia_apikey") or "").strip():
+                probe_tasks.append(self._probe_dingdanxia(str_cfg, jd_sample, tb_sample))
+            # 5. 自定义转链接口
+            if (str_cfg.get("custom_rebate_api_url") or "").strip().startswith(("http://", "https://")):
+                probe_tasks.append(self._probe_custom_api(str_cfg, jd_sample))
+
+            if probe_tasks:
+                probe_results = await asyncio.gather(*probe_tasks, return_exceptions=True)
+                for item in probe_results:
+                    if isinstance(item, Exception):
+                        checks.append({
+                            "id": "live_probe_err",
+                            "name": "在线探测异常",
+                            "category": "live",
+                            "status": "error",
+                            "message": str(item),
+                        })
+                    elif isinstance(item, list):
+                        checks.extend(item)
+                    elif isinstance(item, dict):
+                        checks.append(item)
+
+        err_cnt = sum(1 for c in checks if c["status"] == "error")
+        warn_cnt = sum(1 for c in checks if c["status"] == "warning")
+        live_ok_cnt = sum(1 for c in checks if c["category"] == "live" and c["status"] == "ok")
+
+        if err_cnt > 0:
+            overall = "error"
+            summary = f"发现 {err_cnt} 项配置或鉴权错误，请根据下方提示修正后再保存。"
+        elif warn_cnt > 0:
+            overall = "warning"
+            summary = f"格式基本正确（{live_ok_cnt} 个在线通道已通过），另有 {warn_cnt} 项提示建议留意。"
+        else:
+            overall = "ok"
+            summary = f"全部检测通过！共 {live_ok_cnt} 个在线返利通道实测可用，可以放心开启自动返利。"
+
+        return {
+            "overall": overall,
+            "summary": summary,
+            "checks": checks,
+        }

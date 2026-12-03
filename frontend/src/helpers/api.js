@@ -401,6 +401,16 @@ export function useUpdateSettings() {
 }
 
 /* ==================== 自购返利转链 & 手动洗链 API ==================== */
+export function useCheckRebateConfig() {
+  return useMutation({
+    mutationFn: ({ override_config, test_jd_url = "", test_tb_target = "" }) =>
+      apiRequest("/api/rebate/check", {
+        method: "POST",
+        body: JSON.stringify({ override_config, test_jd_url, test_tb_target }),
+      }),
+  });
+}
+
 export function useConvertRebate() {
   return useMutation({
     mutationFn: ({ text, override_config }) =>

@@ -222,6 +222,12 @@ class RebateConvertRequest(BaseModel):
     override_config: Optional[Dict[str, Any]] = None
 
 
+class RebateCheckRequest(BaseModel):
+    override_config: Optional[Dict[str, Any]] = None
+    test_jd_url: str = ""
+    test_tb_target: str = ""
+
+
 class TestWeChatRequest(BaseModel):
     account_id: str = ""
     conversation_id: str = ""
@@ -921,6 +927,32 @@ async def test_custom_webhook(request: TestCustomWebhookRequest):
 
 
 # ==================== 自购高佣返利转链 & 手动洗链 API ====================
+@app.post("/api/rebate/check")
+async def check_rebate_config(req: RebateCheckRequest):
+    raw_settings = db.get_global_settings()
+    cfg: Dict[str, Any] = {k: str(v.get("value") or "") for k, v in raw_settings.items()}
+    if req.override_config:
+        for k, v in req.override_config.items():
+            if v is not None:
+                cfg[k] = v
+
+    converter = RebateConverter()
+    try:
+        report = await converter.diagnose_config(
+            cfg,
+            test_jd_url=req.test_jd_url,
+            test_tb_target=req.test_tb_target,
+            run_live_probes=True,
+        )
+        return {
+            "success": report["overall"] != "error",
+            "message": report["summary"],
+            "data": report,
+        }
+    finally:
+        await converter.close()
+
+
 @app.post("/api/rebate/convert")
 async def convert_rebate_link(req: RebateConvertRequest):
     raw_settings = db.get_global_settings()

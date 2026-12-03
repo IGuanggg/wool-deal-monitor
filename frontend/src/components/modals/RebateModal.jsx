@@ -10,10 +10,12 @@ import { Badge } from "@/components/ui/badge";
 import {
   useGlobalSettings,
   useUpdateSettings,
+  useCheckRebateConfig,
   useConvertRebate,
 } from "@/helpers/api";
 import {
-  CircleDollarSign, Copy, ExternalLink, Sparkles, Wand2, Wrench,
+  AlertTriangle, CheckCircle2, CircleDollarSign, Copy, ExternalLink,
+  Sparkles, Stethoscope, Wand2, Wrench, XCircle,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -22,14 +24,22 @@ function asBool(v, fallback = false) {
   return ["true", "1", "yes", "on"].includes(String(v).toLowerCase());
 }
 
+function StatusIcon({ status }) {
+  if (status === "ok") return <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-500" />;
+  if (status === "warning") return <AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-500" />;
+  return <XCircle size={15} className="mt-0.5 shrink-0 text-destructive" />;
+}
+
 export default function RebateModal({ initialTab = "config", onClose }) {
   const { data: settings } = useGlobalSettings();
   const updateMut = useUpdateSettings();
+  const checkMut = useCheckRebateConfig();
   const convertMut = useConvertRebate();
 
   const [tab, setTab] = useState(initialTab);
   const [washInput, setWashInput] = useState("");
   const [washResult, setWashResult] = useState(null);
+  const [diagReport, setDiagReport] = useState(null);
 
   const [form, setForm] = useState({
     rebate_enabled: false,
@@ -84,6 +94,23 @@ export default function RebateModal({ initialTab = "config", onClose }) {
     }
   }
 
+  async function handleDiagnose() {
+    try {
+      const res = await checkMut.mutateAsync({ override_config: form });
+      const report = res.data;
+      setDiagReport(report);
+      if (report?.overall === "ok") {
+        toast.success(report.summary || "全部检测通过！");
+      } else if (report?.overall === "warning") {
+        toast.warning(report.summary || "存在提醒项，请查看下方报告");
+      } else {
+        toast.error(report?.summary || "发现配置错误，请核对下方红叉项");
+      }
+    } catch (err) {
+      toast.error(`检测请求失败：${err.message}`);
+    }
+  }
+
   async function handleManualWash() {
     if (!washInput.trim()) {
       return toast.warning("请粘贴商品链接、淘口令或值得买/线报酷链接");
@@ -112,6 +139,13 @@ export default function RebateModal({ initialTab = "config", onClose }) {
     );
   }
 
+  const bannerStyle =
+    diagReport?.overall === "ok"
+      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+      : diagReport?.overall === "warning"
+        ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+        : "border-destructive/40 bg-destructive/10 text-destructive";
+
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose(); }}>
       <DialogContent className="max-w-2xl">
@@ -121,7 +155,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
             自购高佣返利转链 & 在线洗链中心
           </DialogTitle>
           <DialogDescription>
-            抓取到值得买/线报酷优惠后，自动剥离原博主推广尾巴并转成你自己的淘宝/京东/拼多多返利链接再推送（Bark 还会自动附带可一键复制的返利淘口令）。
+            抓取到值得买/线报酷优惠后，自动剥离原博主推广尾巴并转成你自己的淘宝/京东/拼多多返利链接再推送。填完后可先点左下角「一键检测配置」验证格式与密钥是否有效。
           </DialogDescription>
         </DialogHeader>
 
@@ -153,10 +187,10 @@ export default function RebateModal({ initialTab = "config", onClose }) {
           </Button>
         </div>
 
-        <form onSubmit={handleSave} className="flex flex-col gap-4">
+        <form onSubmit={handleSave} className="flex flex-col gap-3.5">
           {/* ==================== TAB 1: AGGREGATOR CONFIG ==================== */}
           {tab === "config" && (
-            <div className="flex max-h-[430px] flex-col gap-3.5 overflow-y-auto pr-1">
+            <div className="flex max-h-[380px] flex-col gap-3.5 overflow-y-auto pr-1">
               <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
                 <div>
                   <strong className="text-sm">开启抓取新品自动走我的返利</strong>
@@ -170,7 +204,6 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                 />
               </div>
 
-              {/* 推广位 ID */}
               <div className="rounded-lg border border-border bg-muted/15 p-3">
                 <strong className="text-xs text-muted-foreground">第一步：填写你在各联盟的推广位 ID（按需填写）</strong>
                 <div className="mt-2 grid grid-cols-2 gap-2.5">
@@ -209,7 +242,6 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                 </div>
               </div>
 
-              {/* 折淘客 / 订单侠 */}
               <div className="rounded-lg border border-border bg-muted/15 p-3">
                 <div className="flex items-center justify-between">
                   <strong className="text-xs text-muted-foreground">
@@ -250,7 +282,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
 
           {/* ==================== TAB 2: OFFICIAL JD & CUSTOM API ==================== */}
           {tab === "advanced" && (
-            <div className="flex max-h-[430px] flex-col gap-3.5 overflow-y-auto pr-1">
+            <div className="flex max-h-[380px] flex-col gap-3.5 overflow-y-auto pr-1">
               <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/15 p-3">
                 <div className="flex items-center justify-between">
                   <div>
@@ -332,7 +364,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
           {tab === "washer" && (
             <div className="flex flex-col gap-3">
               <p className="text-xs text-muted-foreground">
-                粘贴任意 **淘宝/天猫链接、淘口令、京东短链 (`u.jd.com`)、拼多多链接**，甚至是 **什么值得买 / 线报酷文章链接**，一键剥离别人的推广尾巴并洗成你自己的返利链接：
+                粘贴任意淘宝/天猫链接、淘口令、京东短链 (`u.jd.com`)、拼多多链接，甚至是值得买/线报酷文章链接，一键剥离别人的推广尾巴并洗成你自己的返利链接：
               </p>
               <div className="flex gap-2">
                 <Input
@@ -418,7 +450,57 @@ export default function RebateModal({ initialTab = "config", onClose }) {
             </div>
           )}
 
-          <DialogFooter className="mt-1">
+          {/* ==================== 诊断结果报告面板 ==================== */}
+          {diagReport && tab !== "washer" && (
+            <div className="flex flex-col gap-2 rounded-lg border border-border bg-muted/15 p-3">
+              <div className={`rounded-md border px-3 py-2 text-xs font-medium ${bannerStyle}`}>
+                {diagReport.summary}
+              </div>
+              <div className="flex max-h-[180px] flex-col gap-1.5 overflow-y-auto pr-1">
+                {(diagReport.checks || []).map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-start gap-2 rounded-md border border-border/70 bg-background/70 px-2.5 py-2 text-xs"
+                  >
+                    <StatusIcon status={item.status} />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <strong className="text-foreground">{item.name}</strong>
+                        <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                          {item.category === "live" ? "在线实测" : "格式校验"}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-muted-foreground break-all">{item.message}</p>
+                      {item.sample_url && (
+                        <a
+                          href={item.sample_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mt-1 inline-flex items-center gap-1 font-mono text-[11px] text-primary underline"
+                        >
+                          查看实测生成的返利链接 <ExternalLink size={11} />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <DialogFooter className="mt-1 flex-wrap gap-2">
+            {tab !== "washer" && (
+              <Button
+                type="button"
+                variant="secondary"
+                disabled={checkMut.isPending}
+                onClick={handleDiagnose}
+                className="mr-auto"
+              >
+                <Stethoscope size={15} />
+                {checkMut.isPending ? "正在实测接口..." : "一键检测配置是否正确"}
+              </Button>
+            )}
             <Button type="button" variant="outline" onClick={onClose}>关闭</Button>
             <Button type="submit" disabled={updateMut.isPending}>
               {updateMut.isPending ? "保存中..." : "保存返利配置"}
