@@ -1,0 +1,23 @@
+# 免源码、免本地编译部署模板（直接拉取 GitHub Actions 自动构建的 amd64/arm64 镜像）
+# 适合直接粘贴到群晖 / 飞牛 fnOS / 极空间 / 1Panel / Portainer 中一键启动
+# 后续版本升级只需执行: docker compose pull && docker compose up -d（数据在 ./data 中自动热备零丢失）
+services:
+  wool-monitor:
+    image: ghcr.io/iguanggg/wool-deal-monitor:latest
+    container_name: baby-wool-monitor
+    restart: unless-stopped
+    stop_grace_period: 15s
+    ports:
+      - "${PORT:-18080}:18080"
+    environment:
+      - TZ=Asia/Shanghai
+      - HOST=0.0.0.0
+      - PORT=18080
+      # 首次进入面板的默认单密码（无需账号，进入后可在网页「备份与密码」在线修改并永久保存）
+      - ACCESS_PASSWORD=${ACCESS_PASSWORD:-adminadmin}
+      # 首次启动自动导入的预设分类: baby_trial (默认母婴试用) | all (内置5大品类全开) | none
+      - INIT_PRESET_CATEGORY=${INIT_PRESET_CATEGORY:-baby_trial}
+      - SMZDM_MONITOR_CONCURRENCY=${SMZDM_MONITOR_CONCURRENCY:-3}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs

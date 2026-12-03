@@ -19,7 +19,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORT=18080 \
     SMZDM_DATA_DIR=/app/data \
     SMZDM_LOG_DIR=/app/logs \
-    SMZDM_ALLOW_PUBLIC_API=true \
+    ACCESS_PASSWORD=adminadmin \
     INIT_PRESET_CATEGORY=baby_trial
 
 WORKDIR /app
@@ -31,7 +31,7 @@ COPY start.py ./
 COPY src ./src
 COPY --from=frontend-builder /build/static ./static
 
-RUN mkdir -p /app/data /app/logs
+RUN mkdir -p /app/data/backups /app/data/images /app/logs
 
 VOLUME ["/app/data", "/app/logs"]
 EXPOSE 18080

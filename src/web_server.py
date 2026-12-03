@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FastAPI server for the multi-category wool & deal monitor (Docker-ready)."""
+"""FastAPI server for the multi-category wool & deal monitor (Docker-ready with single-password auth & auto-backup)."""
 
 from __future__ import annotations
 
@@ -7,19 +7,22 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import os
+import sqlite3
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import runtime
+from .auth_backup import DataBackupManager, SinglePasswordAuth
 from .database import DatabaseManager
 from .dingtalk_notifier import DingTalkNotifier
 from .monitor import SMZDMMonitor
-from .network_utils import detect_public_ipv4, is_private_or_loopback_host
+from .network_utils import detect_public_ipv4
 from .notifiers_ext import (
     BarkNotifier,
     CustomWebhookNotifier,
@@ -32,16 +35,65 @@ from .wxpusher_notifier import WxPusherNotifier
 
 logger = logging.getLogger(__name__)
 
-db = DatabaseManager(str(runtime.get_database_path()))
+
+def _pre_migration_backup_if_exists(db_file: Path, data_dir: Path) -> None:
+    """在新版本容器启动执行 Schema 迁移前，先对已有数据库做一次原子在线快照。"""
+    if not db_file.exists() or db_file.stat().st_size == 0:
+        return
+    try:
+        backup_dir = data_dir / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst_file = backup_dir / f"backup_startup_{ts}.db"
+        if dst_file.exists():
+            return
+        src_conn = sqlite3.connect(str(db_file), timeout=15)
+        dst_conn = sqlite3.connect(str(dst_file), timeout=15)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        # 只保留最近 10 份启动快照，避免占满磁盘
+        startup_snaps = sorted(
+            backup_dir.glob("backup_startup_*.db"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old_snap in startup_snaps[10:]:
+            old_snap.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning("启动前数据库自动快照跳过: %s", exc)
+
+
+_db_path = runtime.get_database_path()
+_pre_migration_backup_if_exists(_db_path, runtime.get_data_dir())
+
+db = DatabaseManager(str(_db_path))
+auth_mgr = SinglePasswordAuth(db)
+backup_mgr = DataBackupManager(db, runtime.get_data_dir())
 notifier = DingTalkNotifier()
-monitor = SMZDMMonitor(str(runtime.get_database_path()), notifier=notifier)
+monitor = SMZDMMonitor(str(_db_path), notifier=notifier)
 wechat_bridge = WeChatBridgeManager()
 monitor_task: Optional[asyncio.Task] = None
 auto_start_task: Optional[asyncio.Task] = None
 monitor_start_lock = asyncio.Lock()
 auto_start_monitor = os.getenv("AUTO_START_MONITOR", "true").lower() == "true"
-allow_public_api = os.getenv("SMZDM_ALLOW_PUBLIC_API", "true").lower() in {"1", "true", "yes"}
-admin_api_token = os.getenv("ADMIN_API_TOKEN", "").strip()
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
+class JsonImportRequest(BaseModel):
+    bundle: Dict[str, Any]
+    mode: str = "merge"
 
 
 class SchemeCreate(BaseModel):
@@ -180,6 +232,19 @@ class ServerPortUpdate(BaseModel):
     port: int = Field(ge=1, le=65535)
 
 
+def _extract_request_token(request: Request) -> str:
+    header_tok = request.headers.get("X-Access-Token", "").strip()
+    if header_tok:
+        return header_tok
+    auth_header = request.headers.get("Authorization", "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    query_tok = request.query_params.get("access_token", "").strip()
+    if query_tok:
+        return query_tok
+    return ""
+
+
 def _seed_initial_presets_if_needed() -> None:
     """首次空库启动时自动写入默认分类预设（默认导入 baby_trial 母婴试用方案）。"""
     init_cat = os.getenv("INIT_PRESET_CATEGORY", "baby_trial").strip().lower()
@@ -313,7 +378,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
-        logger.info("正在关闭好价羊毛监控 Web 服务...")
+        logger.info("正在优雅关闭好价羊毛监控服务并执行 WAL 数据刷盘...")
         if auto_start_task and not auto_start_task.done():
             auto_start_task.cancel()
             await asyncio.gather(auto_start_task, return_exceptions=True)
@@ -321,9 +386,11 @@ async def lifespan(_app: FastAPI):
         await _stop_monitor_task()
         await notifier.close()
         await wechat_bridge.stop()
+        db.checkpoint_wal()
+        logger.info("SQLite WAL 数据已安全落盘")
 
 
-app = FastAPI(title="好价 & 母婴羊毛线报监控中心", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="好价 & 母婴羊毛线报监控中心", version="2.2.0", lifespan=lifespan)
 
 
 def configure_runtime(host: str, port: int, auto_start: bool = True) -> None:
@@ -345,31 +412,89 @@ _mount_static()
 
 
 @app.middleware("http")
-async def limit_public_access(request: Request, call_next):
+async def password_gate_middleware(request: Request, call_next):
     path = request.url.path
-    if path == "/api/health" or path.startswith("/images/") or path.startswith("/static/") or path == "/":
+    # 开放前端页面静态资源、容器健康检查、登录校验及钉钉外链读图
+    if (
+        path == "/"
+        or path.startswith("/static/")
+        or path.startswith("/images/")
+        or path in {"/api/health", "/api/auth/login", "/api/auth/check"}
+    ):
         return await call_next(request)
 
-    if admin_api_token:
-        header_token = request.headers.get("X-Admin-Token", "").strip()
-        bearer = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-        query_token = request.query_params.get("token", "").strip()
-        if admin_api_token not in {header_token, bearer, query_token}:
-            return JSONResponse({"success": False, "message": "缺少有效的访问令牌 (ADMIN_API_TOKEN)"}, status_code=401)
+    token = _extract_request_token(request)
+    if auth_mgr.verify_token(token):
         return await call_next(request)
 
-    client_host = request.client.host if request.client else ""
-    if allow_public_api or is_private_or_loopback_host(client_host):
-        return await call_next(request)
     return JSONResponse(
-        {"success": False, "message": "公网 API 访问已限制，如需放开请设置 SMZDM_ALLOW_PUBLIC_API=true。"},
-        status_code=403,
+        {
+            "success": False,
+            "code": "UNAUTHORIZED",
+            "message": "访问受保护，请输入访问密码解锁",
+        },
+        status_code=401,
     )
 
 
+# ==================== 健康检查与单密码门禁 API ====================
 @app.get("/api/health")
 async def health():
     return {"success": True, "status": "ok", "monitor_running": monitor.running}
+
+
+@app.get("/api/auth/check")
+async def auth_check(request: Request):
+    token = _extract_request_token(request)
+    authed = auth_mgr.verify_token(token)
+    return {
+        "success": True,
+        "data": {
+            "authenticated": authed,
+            "using_default_password": auth_mgr.is_using_default_password() if authed else False,
+        },
+    }
+
+
+@app.post("/api/auth/login")
+async def auth_login(body: LoginRequest, request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    allowed, wait_sec = auth_mgr.check_rate_limit(client_ip)
+    if not allowed:
+        raise HTTPException(status_code=429, detail=f"尝试次数过多，请等待 {wait_sec} 秒后再试")
+
+    if not auth_mgr.verify_password(body.password):
+        auth_mgr.record_failure(client_ip)
+        raise HTTPException(status_code=401, detail="密码不正确")
+
+    auth_mgr.clear_failures(client_ip)
+    token = auth_mgr.issue_token()
+    return {
+        "success": True,
+        "message": "解锁成功",
+        "data": {
+            "token": token,
+            "using_default_password": auth_mgr.is_using_default_password(),
+        },
+    }
+
+
+@app.post("/api/auth/password")
+async def auth_change_password(body: PasswordChangeRequest):
+    if not auth_mgr.verify_password(body.current_password):
+        raise HTTPException(status_code=400, detail="当前密码不正确")
+    try:
+        new_token = auth_mgr.set_password(body.new_password)
+        return {
+            "success": True,
+            "message": "访问密码已更新并持久化保存",
+            "data": {
+                "token": new_token,
+                "using_default_password": auth_mgr.is_using_default_password(),
+            },
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -380,6 +505,71 @@ async def read_root():
     return HTMLResponse(
         content="<html><body><h1>好价羊毛监控中心</h1><p>前端资源尚未构建，请运行 npm run build。</p></body></html>"
     )
+
+
+# ==================== 防数据丢失：全量导出导入 & SQLite 快照 API ====================
+@app.get("/api/backup/export-json")
+async def export_backup_json():
+    return {"success": True, "data": backup_mgr.export_full_json()}
+
+
+@app.post("/api/backup/import-json")
+async def import_backup_json(req: JsonImportRequest):
+    try:
+        mode = req.mode if req.mode in {"merge", "replace"} else "merge"
+        if mode == "replace":
+            await _stop_monitor_task()
+        stats = backup_mgr.import_full_json(req.bundle, mode=mode)
+        if monitor.running and monitor_task and not monitor_task.done():
+            for s in db.get_schemes():
+                if s["is_active"]:
+                    await monitor.restart_scheme(s["id"])
+        else:
+            await _ensure_monitor_started()
+        return {
+            "success": True,
+            "message": f"导入成功：新增 {stats['imported_schemes']} 个方案、{stats['imported_keywords']} 个关键词",
+            "data": stats,
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/backup/snapshots")
+async def list_db_snapshots():
+    return {"success": True, "data": backup_mgr.list_snapshots()}
+
+
+@app.post("/api/backup/snapshots")
+async def create_db_snapshot():
+    snap = backup_mgr.create_sqlite_snapshot(reason="manual", max_keep=20)
+    if not snap:
+        raise HTTPException(status_code=400, detail="当前数据库尚未生成，无法创建快照")
+    return {"success": True, "message": f"已创建数据库快照 {snap['filename']}", "data": snap}
+
+
+@app.get("/api/backup/snapshots/{filename}")
+async def download_db_snapshot(filename: str):
+    try:
+        snap_path = backup_mgr.resolve_snapshot_path(filename)
+        return FileResponse(
+            path=str(snap_path),
+            filename=snap_path.name,
+            media_type="application/octet-stream",
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/backup/snapshots/{filename}/restore")
+async def restore_db_snapshot(filename: str):
+    try:
+        await _stop_monitor_task()
+        backup_mgr.restore_sqlite_snapshot(filename)
+        await _ensure_monitor_started()
+        return {"success": True, "message": f"已从快照 {filename} 无损恢复数据并重启监控"}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ==================== 内置多品类预设库 API ====================
@@ -798,12 +988,14 @@ async def test_wechat(request: TestWeChatRequest):
 async def get_system_info():
     schemes = db.get_schemes()
     total_keywords = sum(len(db.get_keywords(scheme["id"])) for scheme in schemes)
+    snapshots = backup_mgr.list_snapshots()
     return {
         "success": True,
         "data": {
             "total_schemes": len(schemes),
             "active_schemes": len([scheme for scheme in schemes if scheme["is_active"]]),
             "total_keywords": total_keywords,
+            "snapshots_count": len(snapshots),
             "monitor_running": monitor.running,
             "running_tasks": len(monitor.tasks),
             "database_path": str(runtime.get_database_path()),
@@ -816,13 +1008,25 @@ async def get_system_info():
 
 @app.get("/api/global-settings")
 async def get_global_settings():
-    return {"success": True, "data": db.get_global_settings()}
+    all_settings = db.get_global_settings()
+    safe_settings = {
+        k: v
+        for k, v in all_settings.items()
+        if k not in DataBackupManager.INTERNAL_SETTING_KEYS
+    }
+    return {"success": True, "data": safe_settings}
 
 
 @app.put("/api/global-settings")
 async def update_global_settings(settings: Dict[str, Any] = Body(...)):
-    db.update_global_settings(settings)
-    return {"success": True, "message": "全局设置已更新", "data": db.get_global_settings()}
+    safe_updates = {
+        k: v
+        for k, v in settings.items()
+        if k not in DataBackupManager.INTERNAL_SETTING_KEYS
+    }
+    db.update_global_settings(safe_updates)
+    res = await get_global_settings()
+    return {"success": True, "message": "全局设置已更新", "data": res["data"]}
 
 
 _uvicorn_server = None

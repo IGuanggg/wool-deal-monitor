@@ -3,11 +3,12 @@ import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
   Activity, Bell, CheckCircle2, Clock3, ExternalLink, Layers,
-  ListChecks, Moon, PackageOpen, Play, Plus, RefreshCw, Search,
-  Settings, Smartphone, Sparkles, Sun, Tag, Trash2, Zap,
+  ListChecks, Lock, Moon, PackageOpen, Play, Plus, RefreshCw, Search,
+  Settings, ShieldCheck, Smartphone, Sparkles, Sun, Tag, Trash2, Zap,
 } from "lucide-react";
 
 import {
+  useAuthCheck, clearStoredToken,
   useSchemes, useMonitorStatus, useSystemInfo, useSchemeDetail,
   useCreateScheme, useUpdateScheme, useDeleteScheme, useScanSchemeNow,
   useAddKeyword, useUpdateKeyword, useDeleteKeyword, useRestartScheme,
@@ -28,11 +29,13 @@ import {
   SidebarMenu, SidebarMenuItem, SidebarMenuButton, SidebarMenuAction,
   SidebarMenuBadge, SidebarInset, SidebarTrigger,
 } from "@/components/ui/sidebar";
+import LockScreen from "@/components/LockScreen";
 import SchemeModal from "@/components/modals/SchemeModal";
 import KeywordModal from "@/components/modals/KeywordModal";
 import SettingsModal from "@/components/modals/SettingsModal";
 import PresetLibraryModal from "@/components/modals/PresetLibraryModal";
 import NotifyCenterModal from "@/components/modals/NotifyCenterModal";
+import BackupSecurityModal from "@/components/modals/BackupSecurityModal";
 
 const SOURCE_LABELS = {
   smzdm: "值得买",
@@ -65,7 +68,7 @@ function isTrue(val, def = false) {
 }
 
 /* ---------- AppSidebar ---------- */
-function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme, onOpenPresets }) {
+function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme, onOpenPresets, onOpenBackup }) {
   return (
     <Sidebar collapsible="icon" variant="inset">
       <SidebarHeader>
@@ -74,13 +77,16 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
             <Sparkles size={18} className="group-data-[collapsible=icon]:size-4" />
           </div>
           <div className="flex flex-col group-data-[collapsible=icon]:hidden">
-            <strong className="text-sm">Wool & Deal Monitor</strong>
-            <span className="text-xs text-muted-foreground">多品类好价与羊毛监控</span>
+            <strong className="text-sm">好价 & 羊毛雷达</strong>
+            <span className="text-xs text-muted-foreground">个人私有监控台</span>
           </div>
         </div>
-        <div className="px-2 pt-1 group-data-[collapsible=icon]:hidden">
+        <div className="flex flex-col gap-1.5 px-2 pt-1 group-data-[collapsible=icon]:hidden">
           <Button variant="secondary" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenPresets}>
             <Layers size={14} /> 内置多品类模板库
+          </Button>
+          <Button variant="outline" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenBackup}>
+            <ShieldCheck size={14} className="text-emerald-500" /> 备份防丢 & 密码设置
           </Button>
         </div>
       </SidebarHeader>
@@ -168,9 +174,12 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
 }
 
 /* ---------- MetricCard ---------- */
-function MetricCard({ label, value, icon: Icon, color }) {
+function MetricCard({ label, value, icon: Icon, color, onClick }) {
   return (
-    <Card className="relative overflow-hidden">
+    <Card
+      onClick={onClick}
+      className={`relative overflow-hidden ${onClick ? "cursor-pointer transition-colors hover:border-primary/40" : ""}`}
+    >
       <CardContent className="flex items-center gap-3 p-4">
         <div className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${color || "bg-primary/10 text-primary"}`}>
           <Icon size={20} />
@@ -258,7 +267,6 @@ function DetailView({
 }) {
   return (
     <div className="flex flex-col gap-4">
-      {/* Hero */}
       <Card className="relative overflow-hidden border bg-gradient-to-br from-primary/10 via-muted/50 to-muted">
         <div className="absolute right-0 top-0 h-32 w-32 rounded-full bg-primary/5 blur-3xl" />
         <CardContent className="relative flex flex-wrap items-center justify-between gap-4 p-6">
@@ -302,9 +310,7 @@ function DetailView({
         </CardContent>
       </Card>
 
-      {/* Two-column layout */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        {/* Keywords */}
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
             <div>
@@ -328,7 +334,6 @@ function DetailView({
           </CardContent>
         </Card>
 
-        {/* Products */}
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-base">最近抓到的好价 / 线报</CardTitle>
@@ -348,7 +353,6 @@ function DetailView({
         </Card>
       </div>
 
-      {/* Notification Status Bar */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
           <div>
@@ -444,14 +448,19 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "dark");
   const [selectedId, setSelectedId] = useState(null);
   const [modal, setModal] = useState(null);
+  const [forceLocked, setForceLocked] = useState(false);
 
   const qc = useQueryClient();
 
-  const { data: schemes = [] } = useSchemes();
-  const { data: status = { running: false, running_tasks: 0, active_schemes: 0, schemes: [] } } = useMonitorStatus();
-  const { data: system } = useSystemInfo();
-  const { data: detail, isLoading: detailLoading } = useSchemeDetail(selectedId);
-  const { data: globalSettings } = useGlobalSettings();
+  const { data: authData, isLoading: authLoading, refetch: refetchAuth } = useAuthCheck();
+  const isAuthed = Boolean(authData?.authenticated) && !forceLocked;
+  const usingDefaultPassword = Boolean(authData?.using_default_password);
+
+  const { data: schemes = [] } = useSchemes(isAuthed);
+  const { data: status = { running: false, running_tasks: 0, active_schemes: 0, schemes: [] } } = useMonitorStatus(isAuthed);
+  const { data: system } = useSystemInfo(isAuthed);
+  const { data: detail, isLoading: detailLoading } = useSchemeDetail(selectedId, isAuthed);
+  const { data: globalSettings } = useGlobalSettings(isAuthed);
 
   const createSchemeMut = useCreateScheme();
   const updateSchemeMut = useUpdateScheme();
@@ -468,8 +477,18 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (!selectedId && schemes.length > 0) setSelectedId(schemes[0].id);
-  }, [schemes, selectedId]);
+    function onUnauthorized() {
+      setForceLocked(true);
+    }
+    window.addEventListener("wool:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("wool:unauthorized", onUnauthorized);
+  }, []);
+
+  useEffect(() => {
+    if (isAuthed && !selectedId && schemes.length > 0) {
+      setSelectedId(schemes[0].id);
+    }
+  }, [isAuthed, schemes, selectedId]);
 
   const channelSummary = useMemo(() => {
     const val = (k) => globalSettings?.[k]?.value || "";
@@ -501,11 +520,45 @@ export default function App() {
     [status.schemes, selectedId]
   );
 
+  function handleLockNow() {
+    clearStoredToken();
+    setForceLocked(true);
+    setModal(null);
+    toast.info("控制台已锁定");
+  }
+
+  if (authLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+        正在加载控制台...
+      </div>
+    );
+  }
+
+  if (!isAuthed) {
+    return (
+      <LockScreen
+        theme={theme}
+        onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+        onUnlocked={() => {
+          setForceLocked(false);
+          refetchAuth();
+        }}
+      />
+    );
+  }
+
   const metrics = [
     { label: "监控方案数", value: system?.total_schemes ?? schemes.length, icon: ListChecks, color: "bg-blue-500/10 text-blue-500" },
     { label: "启用方案", value: system?.active_schemes ?? 0, icon: CheckCircle2, color: "bg-green-500/10 text-green-500" },
     { label: "运行中任务", value: status.running_tasks ?? 0, icon: Activity, color: "bg-amber-500/10 text-amber-500" },
-    { label: "监控关键词", value: system?.total_keywords ?? 0, icon: Tag, color: "bg-purple-500/10 text-purple-500" },
+    {
+      label: "安全快照数",
+      value: system?.snapshots_count ?? 0,
+      icon: ShieldCheck,
+      color: "bg-emerald-500/10 text-emerald-500",
+      onClick: () => setModal({ type: "backup", tab: "snapshots" }),
+    },
   ];
 
   async function handleCreateScheme(payload) {
@@ -589,6 +642,7 @@ export default function App() {
         onToggle={handleToggleScheme}
         onNewScheme={() => setModal({ type: "scheme", mode: "create" })}
         onOpenPresets={() => setModal({ type: "presets" })}
+        onOpenBackup={() => setModal({ type: "backup", tab: "backup" })}
       />
 
       <SidebarInset>
@@ -596,10 +650,10 @@ export default function App() {
         <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center gap-2 border-b border-border bg-background/80 px-4 backdrop-blur-sm">
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-2 h-4" />
-          <div className="flex flex-1 items-center gap-2">
-            <h1 className="text-lg font-semibold">好价 & 羊毛线报监控中心</h1>
+          <div className="flex flex-1 items-center gap-2 overflow-hidden">
+            <h1 className="truncate text-base font-semibold sm:text-lg">好价 & 羊毛线报雷达</h1>
             {status.running && (
-              <Badge variant="success" className="gap-1">
+              <Badge variant="success" className="shrink-0 gap-1">
                 <span className="flex size-1.5 rounded-full bg-green-500 animate-pulse" />
                 运行中
               </Badge>
@@ -609,7 +663,7 @@ export default function App() {
             <Button
               variant="outline"
               size="sm"
-              className="hidden sm:inline-flex"
+              className="hidden md:inline-flex"
               onClick={() => setModal({ type: "presets" })}
             >
               <Layers size={15} /> 品类模板库
@@ -625,6 +679,25 @@ export default function App() {
                 <Badge variant="success" className="ml-1 px-1.5 py-0 text-[10px]">{readyChannelCount}</Badge>
               )}
             </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="relative hidden sm:inline-flex"
+                  onClick={() => setModal({ type: "backup", tab: "backup" })}
+                >
+                  <ShieldCheck size={15} className="text-emerald-500" />
+                  备份与密码
+                  {usingDefaultPassword && (
+                    <span className="ml-0.5 size-2 rounded-full bg-amber-500" title="仍在使用默认密码 adminadmin" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {usingDefaultPassword ? "配置备份防丢 / 当前仍为默认密码 adminadmin" : "配置备份防丢与密码设置"}
+              </TooltipContent>
+            </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button variant="ghost" size="icon" onClick={() => qc.invalidateQueries()}>
@@ -649,14 +722,22 @@ export default function App() {
               </TooltipTrigger>
               <TooltipContent>切换亮/暗主题</TooltipContent>
             </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="ghost" size="icon" onClick={handleLockNow}>
+                  <Lock size={17} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>锁定面板</TooltipContent>
+            </Tooltip>
           </div>
         </header>
 
         {/* Main content */}
         <div className="flex flex-1 flex-col gap-4 p-4">
           <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {metrics.map(({ label, value, icon: Icon, color }) => (
-              <MetricCard key={label} label={label} value={value} icon={Icon} color={color} />
+            {metrics.map(({ label, value, icon: Icon, color, onClick }) => (
+              <MetricCard key={label} label={label} value={value} icon={Icon} color={color} onClick={onClick} />
             ))}
           </section>
 
@@ -689,12 +770,13 @@ export default function App() {
             />
           )}
 
-          <footer className="mt-auto flex items-center justify-between pt-2 text-xs text-muted-foreground">
+          <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-2 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <span className={`flex size-1.5 rounded-full ${status.running ? "bg-green-500 animate-pulse" : "bg-muted-foreground/40"}`} />
               {status.running_tasks ? `${status.running_tasks} 个监控方案运行中` : "监控待机"}
+              <span>· 监控总关键词 {system?.total_keywords ?? 0} 个</span>
             </span>
-            <span>Docker 持久化目录: {system?.data_dir || "/app/data"}</span>
+            <span>持久化目录: {system?.data_dir || "/app/data"}（升级镜像自动热备防丢）</span>
           </footer>
         </div>
       </SidebarInset>
@@ -727,6 +809,13 @@ export default function App() {
       {modal?.type === "notify" && (
         <NotifyCenterModal
           initialTab={modal.tab || "bark"}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal?.type === "backup" && (
+        <BackupSecurityModal
+          initialTab={modal.tab || "backup"}
+          usingDefaultPassword={usingDefaultPassword}
           onClose={() => setModal(null)}
         />
       )}

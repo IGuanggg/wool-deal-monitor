@@ -27,10 +27,46 @@
    - **🧩 微信小程序推送**：
      - *小程序云函数/后端 Webhook（推荐）*：抓到新品实时向你的小程序后端 POST 标准结构化好价 JSON（带 `X-Monitor-Signature` HMAC-SHA256 签名），方便入库展示并按用户订阅次数批量分发。
      - *小程序官方订阅消息直推*：对接 `message/subscribe/send`，内置按微信字段前缀（`thing*` 20字、`amount*`、`phrase*` 等）自动格式化截断，避免 `47003` 参数报错。
+5. **个人极简密码门禁 & 容器更新三重防丢**
+   - **单密码解锁**：无需繁琐账号体系，打开网页仅需输入一个密码即可解锁控制台（初始默认密码为 `adminadmin`，进入后可在右上角 **「备份与密码」** 随时修改并加密持久化，内置公网防爆破限流）。
+   - **三重防数据丢失**：① 全部数据库与密码配置持久化在 `./data:/app/data` 挂载卷；② 每次容器重启/镜像升级前自动调用 SQLite 在线热备生成快照（保存在 `./data/backups/`），停机 `SIGTERM` 自动执行 WAL 刷盘；③ 前端内置一键导出/导入全量配置 JSON 与数据库快照在线下载/回滚。
 
 ---
 
 ## 🚀 一键 Docker 部署
+
+### 方式一：直接拉取预编译镜像（推荐 NAS / 1Panel / 免编译秒装）
+
+仓库已配置 GitHub Actions 自动构建 `linux/amd64` 与 `linux/arm64` 双架构镜像并发布至 GHCR，无需克隆源码即可运行（详见 [docker-compose.ghcr.yml](./docker-compose.ghcr.yml)）：
+
+```yaml
+services:
+  wool-monitor:
+    image: ghcr.io/iguanggg/wool-deal-monitor:latest
+    container_name: baby-wool-monitor
+    restart: unless-stopped
+    ports:
+      - "18080:18080"
+    environment:
+      - TZ=Asia/Shanghai
+      - ACCESS_PASSWORD=adminadmin        # 首次初始密码（网页改密后以数据库为准）
+      - INIT_PRESET_CATEGORY=baby_trial   # baby_trial | all | none
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+```
+
+直接保存为 `docker-compose.yml` 后执行：
+
+```bash
+# 首次启动
+docker compose up -d
+
+# 后续更新升级新版本（数据与密码保存在 ./data 中，升级自动热备零丢失）
+docker compose pull && docker compose up -d
+```
+
+### 方式二：克隆源码本地构建（适合二次开发或自定义内置模板）
 
 ```bash
 # 1. 复制环境变量配置（可选）
