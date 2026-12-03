@@ -2,17 +2,16 @@ import React, { useState, useMemo, useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import {
-  Activity, Bell, CheckCircle2, CircleDollarSign, Clock3,
-  ExternalLink, ListChecks, MessageCircle, Moon, PackageOpen,
-  Plus, RefreshCw, Search, Send, Settings, Sparkles, Sun,
-  Tag, Trash2, Zap,
+  Activity, Bell, CheckCircle2, Clock3, ExternalLink, Layers,
+  ListChecks, Moon, PackageOpen, Play, Plus, RefreshCw, Search,
+  Settings, Smartphone, Sparkles, Sun, Tag, Trash2, Zap,
 } from "lucide-react";
 
 import {
   useSchemes, useMonitorStatus, useSystemInfo, useSchemeDetail,
-  useWechatStatus, useCreateScheme, useUpdateScheme, useDeleteScheme,
+  useCreateScheme, useUpdateScheme, useDeleteScheme, useScanSchemeNow,
   useAddKeyword, useUpdateKeyword, useDeleteKeyword, useRestartScheme,
-  useTestWebhook, useTestWechat, useTestWxPusher, useGlobalSettings,
+  useGlobalSettings,
 } from "@/helpers/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
@@ -32,38 +31,55 @@ import {
 import SchemeModal from "@/components/modals/SchemeModal";
 import KeywordModal from "@/components/modals/KeywordModal";
 import SettingsModal from "@/components/modals/SettingsModal";
-import WechatModal from "@/components/modals/WechatModal";
-import DingtalkModal from "@/components/modals/DingtalkModal";
-import WxPusherModal from "@/components/modals/WxPusherModal";
+import PresetLibraryModal from "@/components/modals/PresetLibraryModal";
+import NotifyCenterModal from "@/components/modals/NotifyCenterModal";
 
-const STATUS_LABELS = {
-  online: "在线", connecting: "连接中", reconnecting: "重连中",
-  session_expired: "会话过期", error: "异常", stopped: "已停止",
+const SOURCE_LABELS = {
+  smzdm: "值得买",
+  xianbao: "线报酷",
+  rss: "RSS源",
+};
+
+const SCOPE_LABELS = {
+  all: "双源",
+  smzdm: "值得买",
+  xianbao: "线报源",
 };
 
 function moneyRange(keyword) {
   if (!keyword) return "不限";
   if ((keyword.price_min || 0) <= 0 && Number(keyword.price_max) >= 999999) return "不限价格";
-  return `¥${keyword.price_min || 0} - ¥${keyword.price_max || 999999}`;
+  const maxStr = Number(keyword.price_max) >= 999999 ? "不限" : `¥${keyword.price_max}`;
+  return `¥${keyword.price_min || 0} ~ ${maxStr}`;
 }
 
 function stripTags(value = "") {
   return String(value).replace(/<[^>]+>/g, "").trim();
 }
 
+function isTrue(val, def = false) {
+  if (val === undefined || val === null || val === "") return def;
+  return ["true", "1", "yes", "on"].includes(String(val).toLowerCase());
+}
+
 /* ---------- AppSidebar ---------- */
-function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme }) {
+function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewScheme, onOpenPresets }) {
   return (
     <Sidebar collapsible="icon" variant="inset">
       <SidebarHeader>
         <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-green-500 text-white shadow-md group-data-[collapsible=icon]:size-7">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-emerald-500 text-white shadow-md group-data-[collapsible=icon]:size-7">
             <Sparkles size={18} className="group-data-[collapsible=icon]:size-4" />
           </div>
           <div className="flex flex-col group-data-[collapsible=icon]:hidden">
-            <strong className="text-sm">SMZDM Monitor</strong>
-            <span className="text-xs text-muted-foreground">好价监控桌面版</span>
+            <strong className="text-sm">Wool & Deal Monitor</strong>
+            <span className="text-xs text-muted-foreground">多品类好价与羊毛监控</span>
           </div>
+        </div>
+        <div className="px-2 pt-1 group-data-[collapsible=icon]:hidden">
+          <Button variant="secondary" size="sm" className="w-full justify-start gap-2 text-xs" onClick={onOpenPresets}>
+            <Layers size={14} /> 内置多品类模板库
+          </Button>
         </div>
       </SidebarHeader>
 
@@ -72,7 +88,7 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
           <SidebarGroupLabel>
             <span className="flex items-center gap-1.5">
               <Search size={14} />
-              {schemes.length ? `${schemes.length} 个方案` : "暂无方案"}
+              {schemes.length ? `${schemes.length} 个监控方案` : "暂无方案"}
             </span>
           </SidebarGroupLabel>
           <SidebarGroupAction onClick={onNewScheme} title="新建方案">
@@ -125,7 +141,7 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
               {!schemes.length && (
                 <div className="flex flex-col items-center gap-2 p-4 text-center text-muted-foreground">
                   <PackageOpen size={24} />
-                  <span className="text-xs">创建第一个方案开始监控</span>
+                  <span className="text-xs">从模板库导入或新建方案</span>
                 </div>
               )}
             </SidebarMenu>
@@ -137,15 +153,14 @@ function AppSidebar({ schemes, status, selectedId, onSelect, onToggle, onNewSche
         <div className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground group-data-[collapsible=icon]:hidden">
           <span className="flex items-center gap-1">
             <Activity size={14} className={status.running ? "text-green-500" : "text-muted-foreground/50"} />
-            {status.running_tasks ? `${status.running_tasks} 运行中` : "空闲"}
+            {status.running_tasks ? `${status.running_tasks} 任务运行中` : "待机"}
           </span>
           <span className="flex items-center gap-1">
             <Clock3 size={14} />
-            15s 轮询
+            双源聚合
           </span>
         </div>
       </SidebarFooter>
-
     </Sidebar>
   );
 }
@@ -169,6 +184,7 @@ function MetricCard({ label, value, icon: Icon, color }) {
 
 /* ---------- ProductRow ---------- */
 function ProductRow({ product }) {
+  const srcLabel = SOURCE_LABELS[product.source] || "值得买";
   return (
     <a
       href={product.article_url || "#"}
@@ -177,15 +193,20 @@ function ProductRow({ product }) {
       className="group/prod flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 no-underline transition-colors hover:bg-muted/40 hover:border-primary/30"
     >
       <div className="min-w-0 flex-1">
-        <strong className="block truncate text-sm group-hover/prod:text-primary transition-colors">
-          {product.article_title}
-        </strong>
-        <span className="text-xs text-muted-foreground">
-          {product.keyword} · {product.article_mall || "未知商城"} · {product.article_date || "未知时间"}
+        <div className="flex items-center gap-1.5">
+          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+            {srcLabel}
+          </Badge>
+          <strong className="block truncate text-sm group-hover/prod:text-primary transition-colors">
+            {product.article_title}
+          </strong>
+        </div>
+        <span className="mt-0.5 block text-xs text-muted-foreground">
+          命中: {product.keyword} · {product.article_mall || "精选渠道"} · {product.article_date || ""}
         </span>
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        <span className="font-bold text-rose-400 text-sm">{stripTags(product.article_price || "价格未知")}</span>
+        <span className="font-bold text-rose-400 text-sm">{stripTags(product.article_price || "见详情")}</span>
         {product.article_url && <ExternalLink size={14} className="text-muted-foreground group-hover/prod:text-primary transition-colors" />}
       </div>
     </a>
@@ -194,15 +215,22 @@ function ProductRow({ product }) {
 
 /* ---------- KeywordRow ---------- */
 function KeywordRow({ keyword, onEdit, onDelete }) {
+  const scopeLabel = SCOPE_LABELS[keyword.source_scope || "all"] || "双源";
   return (
     <div className="group/kw flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 transition-colors hover:bg-muted/40">
       <div className="min-w-0 flex-1">
-        <strong className="block truncate text-sm">{keyword.keyword}</strong>
-        <span className="text-xs text-muted-foreground">
-          {keyword.order_type} · {moneyRange(keyword)}
-        </span>
+        <div className="flex items-center gap-2">
+          <strong className="truncate text-sm">{keyword.keyword}</strong>
+          <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">{scopeLabel}</Badge>
+          <span className="text-xs font-medium text-rose-400">{moneyRange(keyword)}</span>
+        </div>
+        <div className="mt-0.5 flex flex-wrap gap-2 text-xs text-muted-foreground">
+          {keyword.must_contain && <span className="truncate">必含: {keyword.must_contain}</span>}
+          {keyword.exclude_words && <span className="truncate">排除: {keyword.exclude_words}</span>}
+          {!keyword.must_contain && !keyword.exclude_words && <span>无附加词组限制</span>}
+        </div>
       </div>
-      <div className="flex shrink-0 gap-1 opacity-0 transition-opacity group-hover/kw:opacity-100">
+      <div className="flex shrink-0 gap-1 opacity-80 transition-opacity group-hover/kw:opacity-100">
         <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={() => onEdit(keyword)}>编辑</Button>
         <Button variant="ghost" size="sm" className="h-7 px-2 text-xs text-destructive" onClick={() => onDelete(keyword.id)}>删除</Button>
       </div>
@@ -211,8 +239,21 @@ function KeywordRow({ keyword, onEdit, onDelete }) {
 }
 
 /* ---------- DetailView ---------- */
-function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, onEdit, onToggle, onRestart, onDelete,
-  onAddKeyword, onEditKeyword, onDeleteKeyword, onTestWebhook, onTestWechat, onOpenWechat, onTestWxPusher }) {
+function DetailView({
+  detail,
+  selectedRuntime,
+  channelSummary,
+  scanning,
+  onEdit,
+  onToggle,
+  onScanNow,
+  onRestart,
+  onDelete,
+  onAddKeyword,
+  onEditKeyword,
+  onDeleteKeyword,
+  onOpenNotifyTab,
+}) {
   return (
     <div className="flex flex-col gap-4">
       {/* Hero */}
@@ -226,17 +267,22 @@ function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, on
               </Badge>
               {selectedRuntime?.is_running && (
                 <span className="flex items-center gap-1 text-xs text-green-500">
-                  <Zap size={12} /> 实时
+                  <Zap size={12} /> 实时双源轮询
                 </span>
               )}
             </div>
             <h2 className="text-2xl font-bold">{detail.name}</h2>
+            {detail.description && (
+              <p className="max-w-2xl text-xs text-muted-foreground">{detail.description}</p>
+            )}
             <p className="text-sm text-muted-foreground">
-              {detail.keywords?.length || 0} 个关键词 · {detail.refresh_interval}s 刷新 ·
-              今日通知 {detail.notification_stats?.success || 0} 条
+              {detail.keywords?.length || 0} 个关键词 · 每 {detail.refresh_interval}s 刷新 · 今日成功推送 {detail.notification_stats?.success || 0} 条
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
+            <Button variant="secondary" onClick={() => onScanNow(detail.id)} disabled={scanning}>
+              <Play size={15} /> {scanning ? "巡检中..." : "立即巡检"}
+            </Button>
             <Button
               variant={detail.is_active ? "default" : "outline"}
               onClick={() => onToggle(detail)}
@@ -245,10 +291,10 @@ function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, on
             </Button>
             <Button variant="outline" onClick={() => onEdit(detail)}>编辑</Button>
             <Button variant="outline" onClick={() => onRestart(detail.id)}>
-              <RefreshCw size={16} /> 重启
+              <RefreshCw size={15} /> 重启
             </Button>
             <Button variant="destructive" onClick={() => onDelete(detail.id)}>
-              <Trash2 size={16} /> 删除
+              <Trash2 size={15} /> 删除
             </Button>
           </div>
         </CardContent>
@@ -260,21 +306,21 @@ function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, on
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
             <div>
-              <CardTitle className="text-base">关键词</CardTitle>
-              <CardDescription>{detail.keywords?.length || 0} 个启用关键词</CardDescription>
+              <CardTitle className="text-base">监控关键词与过滤规则</CardTitle>
+              <CardDescription>支持价格区间、必含特征词与黑名单排除</CardDescription>
             </div>
             <Button variant="outline" size="sm" onClick={onAddKeyword}>
-              <Plus size={14} /> 添加
+              <Plus size={14} /> 添加关键词
             </Button>
           </CardHeader>
-          <CardContent className="flex max-h-[400px] flex-col gap-2 overflow-auto pt-0">
+          <CardContent className="flex max-h-[420px] flex-col gap-2 overflow-auto pt-0">
             {(detail.keywords || []).map((kw) => (
               <KeywordRow key={kw.id} keyword={kw} onEdit={onEditKeyword} onDelete={onDeleteKeyword} />
             ))}
             {!detail.keywords?.length && (
               <div className="flex flex-col items-center gap-2 p-8 text-center text-muted-foreground">
                 <PackageOpen size={24} />
-                <span className="text-sm">还没有关键词，添加一个商品词开始监控</span>
+                <span className="text-sm">还没有关键词，点击右上角添加</span>
               </div>
             )}
           </CardContent>
@@ -283,72 +329,52 @@ function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, on
         {/* Products */}
         <Card>
           <CardHeader className="pb-3">
-            <CardTitle className="text-base">最近发现</CardTitle>
-            <CardDescription>最多显示 50 条历史商品</CardDescription>
+            <CardTitle className="text-base">最近抓到的好价 / 线报</CardTitle>
+            <CardDescription>首次巡检自动入库建立去重基线，后续新上车商品触发推送</CardDescription>
           </CardHeader>
-          <CardContent className="flex max-h-[400px] flex-col gap-2 overflow-auto pt-0">
+          <CardContent className="flex max-h-[420px] flex-col gap-2 overflow-auto pt-0">
             {(detail.recent_products || []).map((product) => (
               <ProductRow key={product.id} product={product} />
             ))}
             {!detail.recent_products?.length && (
               <div className="flex flex-col items-center gap-2 p-8 text-center text-muted-foreground">
                 <PackageOpen size={24} />
-                <span className="text-sm">暂无商品记录，监控发现新品后会出现在这里</span>
+                <span className="text-sm">暂无记录，可点击上方「立即巡检」马上抓取一轮</span>
               </div>
             )}
           </CardContent>
         </Card>
       </div>
 
-      {/* Notification panel */}
+      {/* Notification Status Bar */}
       <Card>
         <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
           <div>
-            <CardTitle className="text-base">通知配置</CardTitle>
-            <CardDescription>今日成功 {detail.notification_stats?.success || 0} 条</CardDescription>
+            <CardTitle className="text-base">实时推送通道状态</CardTitle>
+            <CardDescription>点击任意通道即可配置密钥或发送测试消息</CardDescription>
           </div>
-          <Bell size={18} className="text-muted-foreground" />
+          <Button variant="outline" size="sm" onClick={() => onOpenNotifyTab("bark")}>
+            <Bell size={14} /> 打开推送配置中心
+          </Button>
         </CardHeader>
         <CardContent className="pt-0">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className={`flex size-2.5 rounded-full ${(detail.dingtalk_webhook || globalWebhook) ? "bg-green-500" : "bg-muted-foreground/40"}`} />
-              <span className="text-sm">{(detail.dingtalk_webhook || globalWebhook) ? (detail.dingtalk_webhook ? "已配置自定义钉钉" : "已启用全局钉钉") : "未配置钉钉"}</span>
-            </div>
-            {(detail.dingtalk_webhook || globalWebhook) && (
-              <Button variant="outline" size="sm" onClick={() => onTestWebhook(detail)}>发送测试通知</Button>
-            )}
-            <Separator orientation="vertical" className="h-6" />
-            <div className="flex items-center gap-2">
-              <span className={`flex size-2.5 rounded-full ${detail.wechat_enabled ? "bg-green-500" : "bg-muted-foreground/40"}`} />
-              <span className="text-sm">{detail.wechat_enabled ? "微信通知已启用" : "微信未启用"}</span>
-            </div>
-            {detail.wechat_enabled && (() => {
-              const bound = wechatAccounts[0];
-              if (bound && bound.status && bound.status !== "online") {
-                return (
-                  <span className="text-sm text-destructive">
-                    ⚠️ {STATUS_LABELS[bound.status] || bound.status}
-                    {bound.last_error ? ` - ${bound.last_error}` : ""}
-                  </span>
-                );
-              }
-              return null;
-            })()}
-            {detail.wechat_enabled && (
-              <Button variant="outline" size="sm" onClick={() => onTestWechat(detail)}>测试微信</Button>
-            )}
-            <Button variant="outline" size="sm" onClick={onOpenWechat}>
-              <MessageCircle size={14} /> 绑定微信
-            </Button>
-            <Separator orientation="vertical" className="h-6" />
-            <div className="flex items-center gap-2">
-              <span className={`flex size-2.5 rounded-full ${detail.wxpusher_enabled ? "bg-green-500" : "bg-muted-foreground/40"}`} />
-              <span className="text-sm">{detail.wxpusher_enabled ? "WxPusher 已启用" : "WxPusher 未启用"}</span>
-            </div>
-            {detail.wxpusher_enabled && (
-              <Button variant="outline" size="sm" onClick={() => onTestWxPusher(detail)}>测试 WxPusher</Button>
-            )}
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+            {channelSummary.map((ch) => (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => onOpenNotifyTab(ch.id)}
+                className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2.5 text-left transition-colors hover:bg-muted/40"
+              >
+                <div className="flex items-center gap-2">
+                  <span className={`size-2.5 rounded-full ${ch.ready ? "bg-green-500" : "bg-muted-foreground/40"}`} />
+                  <div>
+                    <div className="text-xs font-medium">{ch.label}</div>
+                    <div className="text-[11px] text-muted-foreground">{ch.ready ? "已就绪" : "点击配置"}</div>
+                  </div>
+                </div>
+              </button>
+            ))}
           </div>
         </CardContent>
       </Card>
@@ -357,21 +383,26 @@ function DetailView({ detail, selectedRuntime, wechatAccounts, globalWebhook, on
 }
 
 /* ---------- WelcomeView ---------- */
-function WelcomeView({ onNewScheme }) {
+function WelcomeView({ onNewScheme, onOpenPresets }) {
   return (
-    <div className="flex min-h-[500px] flex-col items-center justify-center gap-6 text-center">
-      <div className="flex size-20 items-center justify-center rounded-2xl bg-gradient-to-br from-primary to-green-500 text-white shadow-xl">
+    <div className="flex min-h-[460px] flex-col items-center justify-center gap-6 text-center">
+      <div className="flex size-20 items-center justify-center rounded-2xl bg-gradient-to-br from-primary to-emerald-500 text-white shadow-xl">
         <Sparkles size={36} />
       </div>
       <div className="flex flex-col gap-2">
-        <h2 className="text-2xl font-bold">准备好开始监控好价</h2>
-        <p className="max-w-md text-muted-foreground">
-          创建方案、添加关键词，软件会在后台常驻托盘并自动检查新品。
+        <h2 className="text-2xl font-bold">开始监控母婴试用与多品类好价</h2>
+        <p className="max-w-lg text-sm text-muted-foreground">
+          支持「什么值得买 + 线报酷开放流 + 自定义 RSS」双源聚合监控，秒推 Bark、钉钉、微信公众号与小程序。
         </p>
       </div>
-      <Button size="lg" onClick={onNewScheme}>
-        <Plus size={18} /> 创建监控方案
-      </Button>
+      <div className="flex flex-wrap justify-center gap-3">
+        <Button size="lg" onClick={onOpenPresets}>
+          <Layers size={18} /> 从内置品类模板库一键导入
+        </Button>
+        <Button size="lg" variant="outline" onClick={onNewScheme}>
+          <Plus size={18} /> 手动新建方案
+        </Button>
+      </div>
     </div>
   );
 }
@@ -411,32 +442,23 @@ export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "dark");
   const [selectedId, setSelectedId] = useState(null);
   const [modal, setModal] = useState(null);
-  const [appInfo, setAppInfo] = useState(null);
 
   const qc = useQueryClient();
 
-  const { data: schemes = [], isLoading: schemesLoading } = useSchemes();
+  const { data: schemes = [] } = useSchemes();
   const { data: status = { running: false, running_tasks: 0, active_schemes: 0, schemes: [] } } = useMonitorStatus();
   const { data: system } = useSystemInfo();
   const { data: detail, isLoading: detailLoading } = useSchemeDetail(selectedId);
-  const { data: wechatData = { status: null, accounts: [], conversations: [] } } = useWechatStatus();
   const { data: globalSettings } = useGlobalSettings();
-  const globalWebhook = globalSettings?.dingtalk_webhook?.value || "";
-  const globalSecret = globalSettings?.dingtalk_secret?.value || "";
-  const globalWxPusherToken = globalSettings?.wxpusher_app_token?.value || "";
-  const globalWxPusherUid = globalSettings?.wxpusher_uid?.value || "";
-  const wxpusherConfigured = Boolean(globalWxPusherToken && globalWxPusherUid);
 
   const createSchemeMut = useCreateScheme();
   const updateSchemeMut = useUpdateScheme();
   const deleteSchemeMut = useDeleteScheme();
+  const scanNowMut = useScanSchemeNow();
   const addKeywordMut = useAddKeyword(selectedId);
   const updateKeywordMut = useUpdateKeyword(selectedId);
   const deleteKeywordMut = useDeleteKeyword(selectedId);
   const restartSchemeMut = useRestartScheme();
-  const testWebhookMut = useTestWebhook();
-  const testWechatMut = useTestWechat();
-  const testWxPusherMut = useTestWxPusher();
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -447,40 +469,30 @@ export default function App() {
     if (!selectedId && schemes.length > 0) setSelectedId(schemes[0].id);
   }, [schemes, selectedId]);
 
-  useEffect(() => {
-    if (window.pywebview?.api?.getAppInfo) {
-      window.pywebview.api.getAppInfo().then(setAppInfo).catch(() => setAppInfo(null));
-    }
-  }, []);
+  const channelSummary = useMemo(() => {
+    const val = (k) => globalSettings?.[k]?.value || "";
+    const barkReady = isTrue(val("bark_enabled") || "true", true) && Boolean(val("bark_url") || detail?.bark_url);
+    const dingtalkReady = Boolean(val("dingtalk_webhook") || detail?.dingtalk_webhook);
+    const mpReady =
+      Boolean(val("wxpusher_app_token") && val("wxpusher_uid")) ||
+      (isTrue(val("pushplus_enabled")) && Boolean(val("pushplus_token"))) ||
+      (isTrue(val("wechat_mp_enabled")) && Boolean(val("wechat_mp_appid") && val("wechat_mp_template_id")));
+    const miniReady =
+      (isTrue(val("custom_webhook_enabled")) && Boolean(val("custom_webhook_url"))) ||
+      (isTrue(val("wx_mini_enabled")) && Boolean(val("wx_mini_appid") && val("wx_mini_template_id")));
 
-  const wechatAccounts = wechatData.accounts;
-  const wechatConversations = wechatData.conversations;
-  const wechatStatus = wechatData.status;
-  const wechatAccount = wechatData.account;
+    return [
+      { id: "bark", label: "📱 Bark (iOS)", ready: barkReady },
+      { id: "dingtalk", label: "💬 钉钉机器人", ready: dingtalkReady },
+      { id: "mp", label: "📢 公众号推送", ready: mpReady },
+      { id: "mini", label: "🧩 小程序推送", ready: miniReady },
+    ];
+  }, [globalSettings, detail]);
 
-  const wechatDotColor = useMemo(() => {
-    if (!wechatStatus?.running) return "bg-muted-foreground/50";
-    if (!wechatAccount) return "bg-muted-foreground/50";
-    switch (wechatAccount.status) {
-      case "online": return "bg-green-500";
-      case "connecting": return "bg-yellow-500";
-      case "reconnecting": return "bg-yellow-500";
-      case "session_expired": return "bg-red-500";
-      case "error": return "bg-red-500";
-      case "stopped": return "bg-muted-foreground/50";
-      default: return "bg-muted-foreground/50";
-    }
-  }, [wechatStatus?.running, wechatAccount]);
-
-  const wechatTooltipText = useMemo(() => {
-    if (!wechatStatus?.running) return "微信桥接服务未运行";
-    if (!wechatAccount) return "微信未绑定，点击扫码绑定";
-    const label = STATUS_LABELS[wechatAccount.status] || wechatAccount.status || "未知";
-    let text = `微信${label}`;
-    if (wechatAccount.account_id) text += ` · ${wechatAccount.account_id}`;
-    if (wechatAccount.last_error) text += ` · ${wechatAccount.last_error}`;
-    return text;
-  }, [wechatStatus?.running, wechatAccount]);
+  const readyChannelCount = useMemo(
+    () => channelSummary.filter((c) => c.ready).length,
+    [channelSummary]
+  );
 
   const selectedRuntime = useMemo(
     () => status.schemes?.find((s) => s.id === selectedId),
@@ -488,10 +500,10 @@ export default function App() {
   );
 
   const metrics = [
-    { label: "方案总数", value: system?.total_schemes ?? schemes.length, icon: ListChecks, color: "bg-blue-500/10 text-blue-500" },
+    { label: "监控方案数", value: system?.total_schemes ?? schemes.length, icon: ListChecks, color: "bg-blue-500/10 text-blue-500" },
     { label: "启用方案", value: system?.active_schemes ?? 0, icon: CheckCircle2, color: "bg-green-500/10 text-green-500" },
-    { label: "运行任务", value: status.running_tasks ?? 0, icon: Activity, color: "bg-amber-500/10 text-amber-500" },
-    { label: "关键词数", value: system?.total_keywords ?? 0, icon: Tag, color: "bg-purple-500/10 text-purple-500" },
+    { label: "运行中任务", value: status.running_tasks ?? 0, icon: Activity, color: "bg-amber-500/10 text-amber-500" },
+    { label: "监控关键词", value: system?.total_keywords ?? 0, icon: Tag, color: "bg-purple-500/10 text-purple-500" },
   ];
 
   async function handleCreateScheme(payload) {
@@ -527,6 +539,13 @@ export default function App() {
     } catch (e) { toast.error(`删除失败：${e.message}`); }
   }
 
+  async function handleScanNow(id) {
+    try {
+      const res = await scanNowMut.mutateAsync(id);
+      toast.success(res.message || "巡检完成");
+    } catch (e) { toast.error(`巡检失败：${e.message}`); }
+  }
+
   async function handleAddKeyword(payload) {
     try {
       await addKeywordMut.mutateAsync(payload);
@@ -558,38 +577,6 @@ export default function App() {
     } catch (e) { toast.error(`重启失败：${e.message}`); }
   }
 
-  async function handleTestWebhook(scheme) {
-    try {
-      const webhookUrl = scheme.dingtalk_webhook || globalWebhook;
-      const secret = scheme.dingtalk_secret || globalSecret;
-      const res = await testWebhookMut.mutateAsync({ webhook_url: webhookUrl, secret });
-      if (res.success) toast.success(res.message); else toast.warning(res.message);
-    } catch (e) { toast.error(`测试失败：${e.message}`); }
-  }
-
-  async function handleTestWechat(scheme) {
-    try {
-      const res = await testWechatMut.mutateAsync({ account_id: scheme.wechat_account_id || "", conversation_id: scheme.wechat_targets || "" });
-      if (res.success) toast.success(res.message); else toast.warning(res.message);
-    } catch (e) { toast.error(`测试失败：${e.message}`); }
-  }
-
-  async function handleTestWxPusher(scheme) {
-    try {
-      const token = scheme.wxpusher_app_token || globalWxPusherToken;
-      const uid = scheme.wxpusher_uid || globalWxPusherUid;
-      if (!token || !uid) { toast.warning("WxPusher 未配置 AppToken 或 UID"); return; }
-      const res = await testWxPusherMut.mutateAsync({ app_token: token, uid });
-      if (res.success) toast.success(res.message); else toast.warning(res.message);
-    } catch (e) { toast.error(`测试失败：${e.message}`); }
-  }
-
-  function handleRefreshAll() { qc.invalidateQueries(); }
-
-  function minimizeToTray() {
-    if (window.pywebview?.api?.minimizeToTray) window.pywebview.api.minimizeToTray();
-  }
-
   return (
     <SidebarProvider>
       <AppSidebar
@@ -599,6 +586,7 @@ export default function App() {
         onSelect={setSelectedId}
         onToggle={handleToggleScheme}
         onNewScheme={() => setModal({ type: "scheme", mode: "create" })}
+        onOpenPresets={() => setModal({ type: "presets" })}
       />
 
       <SidebarInset>
@@ -607,7 +595,7 @@ export default function App() {
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-2 h-4" />
           <div className="flex flex-1 items-center gap-2">
-            <h1 className="text-lg font-semibold">什么值得买好价监控</h1>
+            <h1 className="text-lg font-semibold">好价 & 羊毛线报监控中心</h1>
             {status.running && (
               <Badge variant="success" className="gap-1">
                 <span className="flex size-1.5 rounded-full bg-green-500 animate-pulse" />
@@ -615,47 +603,33 @@ export default function App() {
               </Badge>
             )}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="sm"
+              className="hidden sm:inline-flex"
+              onClick={() => setModal({ type: "presets" })}
+            >
+              <Layers size={15} /> 品类模板库
+            </Button>
+            <Button
+              variant={readyChannelCount > 0 ? "outline" : "default"}
+              size="sm"
+              onClick={() => setModal({ type: "notify", tab: "bark" })}
+            >
+              <Smartphone size={15} />
+              推送配置
+              {readyChannelCount > 0 && (
+                <Badge variant="success" className="ml-1 px-1.5 py-0 text-[10px]">{readyChannelCount}</Badge>
+              )}
+            </Button>
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => setModal({ type: "dingtalk" })} className="relative">
-                  <Bell size={18} />
-                  <span className={`absolute right-1 top-1 size-2 rounded-full border border-background ${globalWebhook ? "bg-green-500" : "bg-muted-foreground/50"}`} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {globalWebhook ? "钉钉通知已配置" : "钉钉未配置，点击设置"}
-              </TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => setModal({ type: "wechat" })} className="relative">
-                  <MessageCircle size={18} />
-                  <span className={`absolute right-1 top-1 size-2 rounded-full border border-background ${wechatDotColor}`} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {wechatTooltipText}
-              </TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={() => setModal({ type: "wxpusher" })} className="relative">
-                  <Send size={18} />
-                  <span className={`absolute right-1 top-1 size-2 rounded-full border border-background ${wxpusherConfigured ? "bg-green-500" : "bg-muted-foreground/50"}`} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {wxpusherConfigured ? "WxPusher 已配置" : "WxPusher 未配置，点击设置"}
-              </TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon" onClick={handleRefreshAll}>
+                <Button variant="ghost" size="icon" onClick={() => qc.invalidateQueries()}>
                   <RefreshCw size={18} />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>刷新全部</TooltipContent>
+              <TooltipContent>刷新数据</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -663,7 +637,7 @@ export default function App() {
                   <Settings size={18} />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>全局设置</TooltipContent>
+              <TooltipContent>数据源与系统设置</TooltipContent>
             </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -671,26 +645,19 @@ export default function App() {
                   {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>切换主题</TooltipContent>
+              <TooltipContent>切换亮/暗主题</TooltipContent>
             </Tooltip>
-            {window.pywebview?.api && (
-              <Button variant="outline" size="sm" onClick={minimizeToTray} className="ml-2">
-                隐藏到托盘
-              </Button>
-            )}
           </div>
         </header>
 
         {/* Main content */}
         <div className="flex flex-1 flex-col gap-4 p-4">
-          {/* Metrics row */}
           <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             {metrics.map(({ label, value, icon: Icon, color }) => (
               <MetricCard key={label} label={label} value={value} icon={Icon} color={color} />
             ))}
           </section>
 
-          {/* Detail or Welcome */}
           {selectedId ? (
             detailLoading && !detail ? (
               <DetailSkeleton />
@@ -698,34 +665,34 @@ export default function App() {
               <DetailView
                 detail={detail}
                 selectedRuntime={selectedRuntime}
-                wechatAccounts={wechatAccounts}
-                globalWebhook={globalWebhook}
+                channelSummary={channelSummary}
+                scanning={scanNowMut.isPending}
                 onEdit={(d) => setModal({ type: "scheme", mode: "edit", data: d })}
                 onToggle={handleToggleScheme}
+                onScanNow={handleScanNow}
                 onRestart={handleRestartScheme}
                 onDelete={handleDeleteScheme}
                 onAddKeyword={() => setModal({ type: "keyword", mode: "create" })}
                 onEditKeyword={(kw) => setModal({ type: "keyword", mode: "edit", data: kw })}
                 onDeleteKeyword={handleDeleteKeyword}
-                onTestWebhook={handleTestWebhook}
-                onTestWechat={handleTestWechat}
-                onOpenWechat={() => setModal({ type: "wechat" })}
-                onTestWxPusher={handleTestWxPusher}
+                onOpenNotifyTab={(tabId) => setModal({ type: "notify", tab: tabId })}
               />
             ) : (
               <DetailSkeleton />
             )
           ) : (
-            <WelcomeView onNewScheme={() => setModal({ type: "scheme", mode: "create" })} />
+            <WelcomeView
+              onNewScheme={() => setModal({ type: "scheme", mode: "create" })}
+              onOpenPresets={() => setModal({ type: "presets" })}
+            />
           )}
 
-          {/* Status bar */}
           <footer className="mt-auto flex items-center justify-between pt-2 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5">
               <span className={`flex size-1.5 rounded-full ${status.running ? "bg-green-500 animate-pulse" : "bg-muted-foreground/40"}`} />
-              {status.running_tasks ? `${status.running_tasks} 个方案正在监控` : "暂无方案运行"}
+              {status.running_tasks ? `${status.running_tasks} 个监控方案运行中` : "监控待机"}
             </span>
-            <span>{appInfo?.dataDir || system?.data_dir || "runtime data"}</span>
+            <span>Docker 持久化目录: {system?.data_dir || "/app/data"}</span>
           </footer>
         </div>
       </SidebarInset>
@@ -737,8 +704,6 @@ export default function App() {
           initial={modal.data}
           onClose={() => setModal(null)}
           onSubmit={modal.mode === "edit" ? handleUpdateScheme : handleCreateScheme}
-          wechatConversations={wechatConversations}
-          wechatAccount={wechatAccount}
         />
       )}
       {modal?.type === "keyword" && (
@@ -749,17 +714,21 @@ export default function App() {
           onSubmit={modal.mode === "edit" ? handleUpdateKeyword : handleAddKeyword}
         />
       )}
-      {modal?.type === "settings" && <SettingsModal onClose={() => setModal(null)} />}
-      {modal?.type === "dingtalk" && <DingtalkModal onClose={() => setModal(null)} />}
-      {modal?.type === "wxpusher" && <WxPusherModal onClose={() => setModal(null)} />}
-      {modal?.type === "wechat" && (
-        <WechatModal
-          status={wechatStatus}
-          account={wechatAccount}
-          conversations={wechatConversations}
+      {modal?.type === "presets" && (
+        <PresetLibraryModal
+          onClose={() => setModal(null)}
+          onImported={(newId) => {
+            if (newId) setSelectedId(newId);
+          }}
+        />
+      )}
+      {modal?.type === "notify" && (
+        <NotifyCenterModal
+          initialTab={modal.tab || "bark"}
           onClose={() => setModal(null)}
         />
       )}
+      {modal?.type === "settings" && <SettingsModal onClose={() => setModal(null)} />}
     </SidebarProvider>
   );
 }

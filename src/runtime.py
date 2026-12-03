@@ -11,8 +11,8 @@ import sys
 from pathlib import Path
 
 
-APP_NAME = "smzdm_monitor"
-DEFAULT_HOST = "127.0.0.1"
+APP_NAME = "baby_wool_monitor"
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 18080
 
 _server_host = os.getenv("HOST", DEFAULT_HOST)

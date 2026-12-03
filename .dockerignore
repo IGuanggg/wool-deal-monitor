@@ -1,0 +1,17 @@
+.git
+.gitignore
+node_modules
+.venv
+venv
+__pycache__
+*.pyc
+data
+logs
+dist
+build
+*.db
+*.log
+desktop_app.py
+scripts
+wechat_bridge
+assets

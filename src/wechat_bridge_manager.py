@@ -31,14 +31,17 @@ class WeChatBridgeManager:
         self._status_cache_time: float = 0
 
     def find_executable(self) -> Path | None:
-        candidates = [
-            runtime.get_app_root() / "wechat_bridge" / "smzdm_wechat_bridge.exe",
-            runtime.get_resource_root() / "wechat_bridge" / "smzdm_wechat_bridge.exe",
-            runtime.get_project_root() / "wechat_bridge" / "smzdm_wechat_bridge.exe",
+        names = ["smzdm_wechat_bridge", "smzdm_wechat_bridge.exe"]
+        roots = [
+            runtime.get_app_root(),
+            runtime.get_resource_root(),
+            runtime.get_project_root(),
         ]
-        for candidate in candidates:
-            if candidate.exists():
-                return candidate
+        for root in roots:
+            for name in names:
+                candidate = root / "wechat_bridge" / name
+                if candidate.exists():
+                    return candidate
         return None
 
     def headers(self) -> dict[str, str]:
@@ -54,7 +57,7 @@ class WeChatBridgeManager:
 
         exe = self.find_executable()
         if not exe:
-            logger.warning("WeChat bridge executable was not found; WeChat features are disabled")
+            logger.info("Local WeChat bridge binary not bundled (headless/Docker mode); using Bark/DingTalk/MP/MiniProgram channels")
             return
 
         env = os.environ.copy()

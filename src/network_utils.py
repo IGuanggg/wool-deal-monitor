@@ -74,6 +74,18 @@ def is_loopback_host(host_or_url: str) -> bool:
         return False
 
 
+def is_private_or_loopback_host(host_or_url: str) -> bool:
+    """Allow localhost, LAN (192.168.x.x / 10.x.x.x), and Docker bridge (172.16-31.x.x)."""
+    host = _extract_hostname(host_or_url)
+    if not host or host in {"localhost", "testclient"}:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return host.endswith(".local") or host.endswith(".lan")
+
+
 def is_public_url(url: str) -> bool:
     parsed = urlparse(url)
     return parsed.scheme in {"http", "https"} and is_public_host(parsed.hostname or "")

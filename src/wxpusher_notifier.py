@@ -28,7 +28,8 @@ class WxPusherNotifier:
         summary: str = "",
         url: str = "",
     ) -> bool:
-        if not app_token or not uid:
+        uids = [u.strip() for u in str(uid).replace("，", ",").split(",") if u.strip()]
+        if not app_token or not uids:
             logger.warning("WxPusher send skipped: missing app_token or uid")
             return False
 
@@ -36,7 +37,7 @@ class WxPusherNotifier:
             "appToken": app_token,
             "content": content,
             "contentType": content_type,
-            "uids": [uid],
+            "uids": uids,
         }
         if summary:
             payload["summary"] = summary[:100]

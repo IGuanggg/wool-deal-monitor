@@ -1,116 +1,249 @@
 #!/usr/bin/env python3
 """
-??????????????????- ??????
+多品类好价 & 母婴羊毛线报监控核心引擎
+支持：
+- 双源并发抓取：什么值得买好价流 + 线报酷开放 API + 自定义 RSS/Atom
+- 精准规则过滤：价格区间、标题智能提价、必含词组、排除黑名单
+- 全渠道即时推送：Bark、钉钉加签卡片、微信公众号（WxPusher / PushPlus / 官方模板消息）、微信小程序（官方订阅消息 / 云函数 Webhook）
 """
 
+from __future__ import annotations
+
 import asyncio
-import aiohttp
-import time
-import re
 import logging
 import os
+import re
 from datetime import datetime
 from html import unescape
-from typing import List, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+import aiohttp
+
+from . import runtime
 from .database import DatabaseManager
 from .dingtalk_notifier import DingTalkNotifier
 from .image_cache import ImageCache
 from .network_utils import is_public_host as host_is_public, is_public_url as url_is_public
+from .notifiers_ext import (
+    BarkNotifier,
+    CustomWebhookNotifier,
+    PushPlusNotifier,
+    WeChatCloudAPINotifier,
+)
 from .wechat_notifier import WeChatNotifier
 from .wxpusher_notifier import WxPusherNotifier
-from . import runtime
+from .xianbao_crawler import XianbaoAggregator, matches_text_rules, parse_deal_price
 
 logger = logging.getLogger(__name__)
+
+
+def _as_bool(val: Any, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+
 
 class SMZDMMonitor:
     def __init__(self, db_path: str = None, notifier: DingTalkNotifier = None):
         db_path = db_path or str(runtime.get_database_path())
         self.db = DatabaseManager(db_path)
         self.notifier = notifier or DingTalkNotifier()
+        self.bark_notifier = BarkNotifier()
+        self.pushplus_notifier = PushPlusNotifier()
+        self.wx_cloud_notifier = WeChatCloudAPINotifier()
+        self.custom_webhook_notifier = CustomWebhookNotifier()
         self.wechat_notifier = WeChatNotifier(
             bridge_url=os.getenv("WECHAT_BRIDGE_URL", "http://127.0.0.1:18012"),
             token=os.getenv("WECHAT_BRIDGE_TOKEN", ""),
         )
         self.wxpusher_notifier = WxPusherNotifier()
+        self.xianbao_aggregator = XianbaoAggregator()
         self.image_cache = ImageCache(db_path=db_path)
         self.api_base_url = os.getenv("SMZDM_API_BASE_URL", "https://api.smzdm.com/v1/list")
         self.running = False
-        self.tasks = {}
+        self.tasks: Dict[int, asyncio.Task] = {}
         self._wechat_alert_sent = False
         try:
             self.max_concurrency = max(1, int(os.getenv("SMZDM_MONITOR_CONCURRENCY", "3")))
         except ValueError:
             self.max_concurrency = 3
         self.keyword_semaphore: Optional[asyncio.Semaphore] = None
-        
-    async def fetch_products(self, session: aiohttp.ClientSession, keyword: str, **params) -> List[Dict]:
-        """?????????"""
+
+    async def fetch_smzdm_products(
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        **params,
+    ) -> List[Dict[str, Any]]:
+        """拉取什么值得买好价频道商品（保留国内好价1 / 发现2 / 海淘5，剔除好文评测11）。"""
         try:
-            # ?????????
             api_params = {
-                'keyword': keyword,
-                'category_id': params.get('category_id', ''),
-                'brand_id': params.get('brand_id', ''),
-                'mall_id': params.get('mall_id', ''),
-                'order': params.get('order_type', 'time'),
-                'limit': params.get('limit', 20),
-                'offset': params.get('offset', 0)
+                "keyword": keyword,
+                "category_id": params.get("category_id", ""),
+                "brand_id": params.get("brand_id", ""),
+                "mall_id": params.get("mall_id", ""),
+                "order": params.get("order_type", "time"),
+                "limit": params.get("limit", 20),
+                "offset": params.get("offset", 0),
+                "f": "wxapp",
+                "wxapp": "zdmapp",
             }
-            
+
             headers = {
-                'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
-                'Accept': 'application/json, text/plain, */*',
-                'Referer': 'https://search.smzdm.com/'
+                "User-Agent": (
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json, text/plain, */*",
+                "Referer": "https://search.smzdm.com/",
             }
-            
+
             async with session.get(self.api_base_url, params=api_params, headers=headers) as response:
                 if response.status == 200:
-                    data = await response.json()
-                    if str(data.get('error_code', '1')) == '0':
-                        rows = data.get('data', {}).get('rows', [])
-                        faxian_rows = [r for r in rows if str(r.get('article_channel_id', '')) == '2']
-                        if len(faxian_rows) < len(rows):
-                            logger.info("Filtered %d non-faxian results (articles/etc), kept %d deals", len(rows) - len(faxian_rows), len(faxian_rows))
-                        return faxian_rows
-                    else:
-                        logger.error(f"API???: {data.get('error_msg', '??????')}")
+                    data = await response.json(content_type=None)
+                    if str(data.get("error_code", "1")) == "0":
+                        rows = data.get("data", {}).get("rows", [])
+                        deal_channels = {"1", "2", "5"}
+                        deal_rows: List[Dict[str, Any]] = []
+                        for row in rows:
+                            ch = str(row.get("article_channel_id", "")).strip()
+                            if ch in deal_channels:
+                                row["source"] = "smzdm"
+                                deal_rows.append(row)
+                        return deal_rows
+                    logger.warning("SMZDM API 返回错误: %s", data.get("error_msg", "未知错误"))
                 else:
-                    logger.error(f"HTTP???: {response.status}")
-                    
-        except Exception as e:
-            logger.error(f"????????????: {e}")
-        
-        return []
-    
-    def clean_price(self, price_str: str) -> float:
-        """??????????????????"""
-        if not price_str:
-            return 0.0
-        
-        # ???HTML???
-        clean_str = re.sub(r'<[^>]+>', '', price_str)
-        # ??????
-        numbers = re.findall(r'\d+\.?\d*', clean_str)
-        if numbers:
-            return float(numbers[0])
-        return 0.0
+                    logger.warning("SMZDM HTTP 状态码异常: %s", response.status)
+        except Exception as exc:
+            logger.error("请求什么值得买接口异常 (%s): %s", keyword, exc)
 
-    def _clean_display_text(self, value, default: str = "") -> str:
+        return []
+
+    async def fetch_products_multi_source(
+        self,
+        session: aiohttp.ClientSession,
+        keyword_data: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """按关键词的数据源范围（all / smzdm / xianbao）聚合多源线报。"""
+        keyword = keyword_data["keyword"]
+        scope = (keyword_data.get("source_scope") or "all").strip().lower()
+        price_min = float(keyword_data.get("price_min") or 0)
+        price_max = float(keyword_data.get("price_max") or 999999)
+
+        fetch_jobs = []
+        if scope in ("all", "smzdm"):
+            fetch_jobs.append(
+                self.fetch_smzdm_products(
+                    session,
+                    keyword,
+                    category_id=keyword_data.get("category_id", ""),
+                    brand_id=keyword_data.get("brand_id", ""),
+                    mall_id=keyword_data.get("mall_id", ""),
+                    order_type=keyword_data.get("order_type", "time"),
+                    limit=20,
+                )
+            )
+
+        if scope in ("all", "xianbao"):
+            xianbao_enabled = _as_bool(self.db.get_config("xianbao_enabled"), True)
+            if xianbao_enabled:
+                base_url = self.db.get_config("xianbao_base_url") or "https://new.xianbao.fun"
+                fetch_jobs.append(
+                    self.xianbao_aggregator.fetch_xianbao_search(
+                        session=session,
+                        keyword=keyword,
+                        base_url=base_url,
+                        price_min=price_min,
+                        price_max=price_max,
+                        limit=20,
+                    )
+                )
+            raw_rss = self.db.get_config("custom_rss_urls") or ""
+            rss_urls = [u.strip() for u in raw_rss.splitlines() if u.strip()]
+            if rss_urls:
+                fetch_jobs.append(
+                    self.xianbao_aggregator.fetch_custom_rss(
+                        session=session,
+                        rss_urls=rss_urls,
+                        keyword=keyword,
+                    )
+                )
+
+        if not fetch_jobs:
+            return []
+
+        results = await asyncio.gather(*fetch_jobs, return_exceptions=True)
+        combined: List[Dict[str, Any]] = []
+        for res in results:
+            if isinstance(res, Exception):
+                logger.warning("多源抓取子任务异常: %s", res)
+                continue
+            if isinstance(res, list):
+                combined.extend(res)
+        return combined
+
+    def filter_products(
+        self,
+        products: List[Dict[str, Any]],
+        keyword_data: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        """执行必含词、排除词黑名单与价格区间精准过滤。"""
+        price_min = float(keyword_data.get("price_min") or 0)
+        price_max = float(keyword_data.get("price_max") or 999999)
+        must_contain = str(keyword_data.get("must_contain") or "")
+        exclude_words = str(keyword_data.get("exclude_words") or "")
+        allow_unknown_price = _as_bool(keyword_data.get("allow_unknown_price"), True)
+
+        has_price_limit = price_min > 0 or price_max < 999999
+        filtered: List[Dict[str, Any]] = []
+
+        for product in products:
+            title = self._clean_display_text(product.get("article_title"), "")
+            if not title:
+                continue
+
+            if not matches_text_rules(title, must_contain=must_contain, exclude_words=exclude_words):
+                continue
+
+            parsed_price = product.get("parsed_price")
+            if parsed_price is None:
+                parsed_price = parse_deal_price(product.get("article_price"), title)
+                product["parsed_price"] = parsed_price
+
+            if has_price_limit:
+                if parsed_price is None:
+                    if not allow_unknown_price:
+                        continue
+                elif not (price_min <= parsed_price <= price_max):
+                    continue
+
+            filtered.append(product)
+
+        return filtered
+
+    def _clean_display_text(self, value: Any, default: str = "") -> str:
         if value is None:
             return default
         text = unescape(re.sub(r"<[^>]+>", "", str(value))).strip()
         text = re.sub(r"\s+", " ", text)
         return text or default
 
-    def format_price_text(self, product: Dict) -> str:
+    def format_price_text(self, product: Dict[str, Any]) -> str:
         for field in ("article_price", "article_subtitle", "real_price_title", "price"):
             price = self._clean_display_text(product.get(field))
             if price:
                 return price
-        return "???"
+        if product.get("parsed_price") is not None:
+            val = product["parsed_price"]
+            return "免费领" if val == 0 else f"¥{val:g}"
+        return "见详情"
 
-    def format_product_time(self, product: Dict) -> str:
+    def format_product_time(self, product: Dict[str, Any]) -> str:
         timestamp_text = ""
         timestamp = product.get("publish_date_lt") or product.get("article_publish_time")
         if timestamp:
@@ -120,7 +253,7 @@ class SMZDMMonitor:
                     ts = ts // 1000
                 timestamp_text = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
             except (TypeError, ValueError, OSError):
-                logger.debug("Unable to parse product timestamp: %r", timestamp)
+                pass
 
         for field in ("article_format_date", "article_date", "pubdate", "date"):
             product_time = self._clean_display_text(product.get(field))
@@ -129,9 +262,9 @@ class SMZDMMonitor:
                     return timestamp_text
                 return product_time
 
-        return timestamp_text
+        return timestamp_text or datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    def get_product_image_url(self, product: Dict) -> str:
+    def get_product_image_url(self, product: Dict[str, Any]) -> str:
         for field in ("article_pic", "focus_pic_url", "article_image", "image_url", "pic_url"):
             image_url = self._clean_display_text(product.get(field))
             if image_url:
@@ -173,32 +306,16 @@ class SMZDMMonitor:
                     server_port=image_config["port"],
                 )
                 if local_url:
-                    logger.info("DingTalk product image cached to public URL: %s", local_url)
                     return local_url
             except Exception as exc:
-                logger.warning("Failed to cache product image for DingTalk: %s", exc)
+                logger.warning("缓存商品图片失败: %s", exc)
 
             if self.is_public_url(source_image_url):
-                logger.info(
-                    "Falling back to source image URL after local public cache failed: %s",
-                    source_image_url,
-                )
                 return source_image_url
-
             return ""
 
         if self.is_public_url(source_image_url):
-            logger.info(
-                "image_server_host is not public (%s); use source image URL for DingTalk: %s",
-                image_config.get("host"),
-                source_image_url,
-            )
             return source_image_url
-
-        logger.info(
-            "Skip DingTalk image because neither image_server_host nor source image URL is public: %s",
-            image_config.get("host"),
-        )
         return ""
 
     async def get_wechat_image_path(self, image_url: str) -> str:
@@ -209,307 +326,458 @@ class SMZDMMonitor:
             cache_path = await self.image_cache.cache_and_get_path(source_image_url)
             return str(cache_path) if cache_path else ""
         except Exception as exc:
-            logger.warning("Failed to cache product image for WeChat: %s", exc)
+            logger.warning("缓存微信本地图片失败: %s", exc)
             return ""
-    
-    def filter_by_price(self, products: List[Dict], price_min: float, price_max: float) -> List[Dict]:
-        """????????????"""
-        if price_min <= 0 and price_max >= 999999:
-            return products
-        
-        filtered = []
-        for product in products:
-            price = self.clean_price(product.get('article_price', ''))
-            if price_min <= price <= price_max:
-                filtered.append(product)
-        
-        return filtered
-    
-    async def monitor_keyword(self, session: aiohttp.ClientSession, scheme_id: int, keyword_data: Dict) -> List[Dict]:
-        """Monitor one keyword."""
+
+    async def monitor_keyword(
+        self,
+        session: aiohttp.ClientSession,
+        scheme_id: int,
+        keyword_data: Dict[str, Any],
+        notify_on_initial: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """执行单个关键词的多源抓取、规则过滤与去重入库。"""
         try:
-            is_initial_run = not self.db.has_keyword_history(keyword_data['id'])
+            kw_id = keyword_data["id"]
+            is_initial_run = (
+                not _as_bool(keyword_data.get("initialized"), False)
+                and not self.db.has_keyword_history(kw_id)
+            )
+
             if self.keyword_semaphore is None:
                 self.keyword_semaphore = asyncio.Semaphore(self.max_concurrency)
 
             async with self.keyword_semaphore:
-                products = await self.fetch_products(
-                    session,
-                    keyword_data['keyword'],
-                    category_id=keyword_data.get('category_id', ''),
-                    brand_id=keyword_data.get('brand_id', ''),
-                    mall_id=keyword_data.get('mall_id', ''),
-                    order_type=keyword_data.get('order_type', 'time'),
-                    limit=20
-                )
+                raw_products = await self.fetch_products_multi_source(session, keyword_data)
 
-            # ??????
-            filtered_products = self.filter_by_price(
-                products,
-                keyword_data.get('price_min', 0),
-                keyword_data.get('price_max', 999999)
-            )
+            filtered_products = self.filter_products(raw_products, keyword_data)
 
-            new_products = []
+            new_products: List[Dict[str, Any]] = []
             for product in filtered_products:
-                product_id = self.db.add_product(
-                    scheme_id,
-                    keyword_data['id'],
-                    product
-                )
+                product["matched_keyword"] = keyword_data["keyword"]
+                product_id = self.db.add_product(scheme_id, kw_id, product)
                 if product_id:
-                    product['db_id'] = product_id
+                    product["db_id"] = product_id
                     new_products.append(product)
-                    logger.info(f"???????? {product.get('article_title', '')[:50]}...")
+                    logger.info(
+                        "发现新线报 [%s]: %s (%s)",
+                        product.get("source", "smzdm"),
+                        product.get("article_title", "")[:45],
+                        product.get("article_price", ""),
+                    )
 
-            if is_initial_run:
+            if not _as_bool(keyword_data.get("initialized"), False):
+                self.db.update_keyword(kw_id, initialized=1)
+
+            if is_initial_run and not notify_on_initial:
                 logger.info(
-                    "Keyword '%s' initial run saved %s product(s); skip product notifications until future changes.",
-                    keyword_data['keyword'],
+                    "关键词 '%s' 首次初始化入库 %s 条基准商品，跳过历史刷屏推送；后续新增将实时推送。",
+                    keyword_data["keyword"],
                     len(new_products),
                 )
                 return []
 
             return new_products
-                
-        except Exception as e:
-            logger.error(f"????????'{keyword_data['keyword']}' ???: {e}")
+        except Exception as exc:
+            logger.error("监控关键词 '%s' 异常: %s", keyword_data.get("keyword"), exc)
             return []
-    async def monitor_scheme(self, scheme_id: int):
-        """Monitor one scheme."""
+
+    async def scan_scheme_once(self, scheme_id: int, force_notify_initial: bool = False) -> Dict[str, Any]:
+        """手动立即触发一次指定方案扫描（供 Web 后台「立即巡检」调用）。"""
         scheme = self.db.get_scheme(scheme_id)
-        if not scheme or not scheme['is_active']:
+        if not scheme:
+            return {"scanned_keywords": 0, "new_products": 0}
+        keywords = self.db.get_keywords(scheme_id)
+        if not keywords:
+            return {"scanned_keywords": 0, "new_products": 0}
+
+        timeout = aiohttp.ClientTimeout(total=25, connect=8, sock_read=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            tasks = [
+                self.monitor_keyword(
+                    session,
+                    scheme_id,
+                    kw,
+                    notify_on_initial=force_notify_initial,
+                )
+                for kw in keywords
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        all_new: List[Dict[str, Any]] = []
+        for res in results:
+            if isinstance(res, list) and res:
+                all_new.extend(res)
+
+        if all_new:
+            await self.send_notifications(scheme, all_new, allow_when_stopped=True)
+        self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
+        return {"scanned_keywords": len(keywords), "new_products": len(all_new)}
+
+    async def monitor_scheme(self, scheme_id: int):
+        """常驻轮询监控单个方案。"""
+        scheme = self.db.get_scheme(scheme_id)
+        if not scheme or not scheme["is_active"]:
             return
 
-        logger.info("Start monitoring scheme: %s", scheme['name'])
+        logger.info("启动方案监控: %s", scheme["name"])
 
         timeout = aiohttp.ClientTimeout(total=25, connect=8, sock_read=15)
         connector = aiohttp.TCPConnector(limit=self.max_concurrency, limit_per_host=self.max_concurrency)
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             while self.running and scheme_id in self.tasks:
                 try:
-                    if not self.running or scheme_id not in self.tasks:
+                    scheme = self.db.get_scheme(scheme_id)
+                    if not scheme or not scheme["is_active"]:
                         break
 
                     keywords = self.db.get_keywords(scheme_id)
                     if not keywords:
-                        logger.warning("Scheme %s has no active keywords", scheme['name'])
-                        await asyncio.sleep(scheme['refresh_interval'])
+                        logger.warning("方案 %s 暂无启用关键词", scheme["name"])
+                        await asyncio.sleep(max(15, int(scheme.get("refresh_interval") or 60)))
                         continue
 
-                    if not self.running or scheme_id not in self.tasks:
-                        break
-
-                    tasks = [self.monitor_keyword(session, scheme_id, keyword) for keyword in keywords]
+                    tasks = [self.monitor_keyword(session, scheme_id, kw) for kw in keywords]
                     results = await asyncio.gather(*tasks, return_exceptions=True)
 
                     if not self.running or scheme_id not in self.tasks:
                         break
 
-                    all_new_products = []
+                    all_new_products: List[Dict[str, Any]] = []
                     for result in results:
                         if isinstance(result, Exception):
-                            logger.error("Keyword monitor error: %s", result)
+                            logger.error("关键词子任务异常: %s", result)
                             continue
                         if result:
                             all_new_products.extend(result)
 
-                    if not self.running or scheme_id not in self.tasks:
-                        break
-
-                    if all_new_products and (scheme.get('dingtalk_webhook') or scheme.get('wechat_enabled') or scheme.get('wxpusher_enabled')):
+                    if all_new_products:
                         await self.send_notifications(scheme, all_new_products)
 
-                    if not self.running or scheme_id not in self.tasks:
-                        break
-
                     self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
-                    logger.info("Scheme %s monitor cycle complete; new_products=%s", scheme['name'], len(all_new_products))
-
+                    logger.info(
+                        "方案 [%s] 本轮扫描完成，新增匹配=%s",
+                        scheme["name"],
+                        len(all_new_products),
+                    )
                 except asyncio.CancelledError:
                     raise
-                except Exception as e:
-                    logger.error("Monitor scheme %s failed: %s", scheme['name'], e)
+                except Exception as exc:
+                    logger.error("监控方案 %s 执行异常: %s", scheme_id, exc)
 
-                for _ in range(scheme['refresh_interval']):
+                interval = max(20, int(scheme.get("refresh_interval") or 60))
+                for _ in range(interval):
                     if not self.running or scheme_id not in self.tasks:
                         break
                     await asyncio.sleep(1)
 
-    async def send_notifications(self, scheme: Dict, products: List[Dict]):
-        """Send configured DingTalk and WeChat notifications."""
-        global_webhook = self.db.get_config('dingtalk_webhook') or ''
-        global_wxpusher_token = self.db.get_config('wxpusher_app_token') or ''
-        global_wxpusher_uid = self.db.get_config('wxpusher_uid') or ''
-        has_dingtalk = scheme.get('dingtalk_webhook') or global_webhook
-        has_wxpusher = scheme.get('wxpusher_enabled') and (scheme.get('wxpusher_app_token') or global_wxpusher_token) and (scheme.get('wxpusher_uid') or global_wxpusher_uid)
-        if not has_dingtalk and not scheme.get('wechat_enabled') and not has_wxpusher:
+    async def send_notifications(
+        self,
+        scheme: Dict[str, Any],
+        products: List[Dict[str, Any]],
+        allow_when_stopped: bool = False,
+    ) -> None:
+        """统一分发所有已配置的通知渠道（Bark / 钉钉 / 公众号 / 小程序 / 微信桥接）。"""
+        if not products:
             return
 
-        try:
-            if not products:
-                return
+        # 读取全局渠道配置
+        global_dingtalk_webhook = self.db.get_config("dingtalk_webhook") or ""
+        global_dingtalk_secret = self.db.get_config("dingtalk_secret") or ""
 
-            logger.info("Preparing %s notification(s) for scheme %s", len(products), scheme.get('name'))
+        global_bark_enabled = _as_bool(self.db.get_config("bark_enabled"), True)
+        global_bark_url = self.db.get_config("bark_url") or ""
+        bark_group = self.db.get_config("bark_group") or scheme.get("name") or "好价羊毛监控"
+        bark_level = self.db.get_config("bark_level") or "timeSensitive"
+        bark_sound = self.db.get_config("bark_sound") or ""
 
-            for product in products:
-                if not self.running:
-                    logger.info("Notification loop stopped because monitor is stopping")
-                    break
+        global_wxpusher_token = self.db.get_config("wxpusher_app_token") or ""
+        global_wxpusher_uid = self.db.get_config("wxpusher_uid") or ""
 
-                try:
-                    product_title = self._clean_display_text(product.get('article_title'), 'No title')[:80]
-                    price_text = self.format_price_text(product)
-                    mall = self._clean_display_text(product.get('article_mall'), 'Unknown mall')
-                    product_time = self.format_product_time(product)
-                    sent_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    article_url = product.get('article_url', '')
-                    pic_url = self.get_product_image_url(product)
+        pushplus_enabled = _as_bool(self.db.get_config("pushplus_enabled"), False)
+        pushplus_token = self.db.get_config("pushplus_token") or ""
 
-                    card_title = f"{scheme['name']} 发现新好价"
-                    message_parts = [
-                        f"### {product_title}",
-                        "",
-                        f"- **价格**: {price_text}",
-                        f"- **商城**: {mall}",
-                    ]
-                    if product_time:
-                        message_parts.append(f"- **SMZDM时间**: {product_time}")
-                    message_parts.append(f"- **发送时间**: {sent_time}")
+        wechat_mp_enabled = _as_bool(self.db.get_config("wechat_mp_enabled"), False)
+        wechat_mp_appid = self.db.get_config("wechat_mp_appid") or ""
+        wechat_mp_secret = self.db.get_config("wechat_mp_secret") or ""
+        wechat_mp_tpl_id = self.db.get_config("wechat_mp_template_id") or ""
+        wechat_mp_openids = self.db.get_config("wechat_mp_openids") or ""
+        wechat_mp_data_tpl = self.db.get_config("wechat_mp_data_template") or ""
+        wechat_mp_mini_appid = self.db.get_config("wechat_mp_mini_appid") or ""
+        wechat_mp_mini_page = self.db.get_config("wechat_mp_mini_page") or ""
+
+        wx_mini_enabled = _as_bool(self.db.get_config("wx_mini_enabled"), False)
+        wx_mini_appid = self.db.get_config("wx_mini_appid") or ""
+        wx_mini_secret = self.db.get_config("wx_mini_secret") or ""
+        wx_mini_tpl_id = self.db.get_config("wx_mini_template_id") or ""
+        wx_mini_openids = self.db.get_config("wx_mini_openids") or ""
+        wx_mini_page = self.db.get_config("wx_mini_page") or "pages/index/index"
+        wx_mini_data_tpl = self.db.get_config("wx_mini_data_template") or ""
+
+        custom_wh_enabled = _as_bool(self.db.get_config("custom_webhook_enabled"), False)
+        custom_wh_url = self.db.get_config("custom_webhook_url") or ""
+        custom_wh_secret = self.db.get_config("custom_webhook_secret") or ""
+
+        # 判断各通道在当前方案是否激活
+        dingtalk_webhook = scheme.get("dingtalk_webhook") or global_dingtalk_webhook
+        dingtalk_secret = scheme.get("dingtalk_secret") or global_dingtalk_secret
+
+        scheme_bark_on = _as_bool(scheme.get("bark_enabled"), True)
+        bark_target = (scheme.get("bark_url") or "").strip() or (global_bark_url if global_bark_enabled else "")
+        use_bark = bool(scheme_bark_on and bark_target)
+
+        scheme_wxpusher_on = _as_bool(scheme.get("wxpusher_enabled"), True)
+        wxpusher_token = scheme.get("wxpusher_app_token") or global_wxpusher_token
+        wxpusher_uid = scheme.get("wxpusher_uid") or global_wxpusher_uid
+        use_wxpusher = bool(scheme_wxpusher_on and wxpusher_token and wxpusher_uid)
+
+        scheme_mp_on = _as_bool(scheme.get("mp_enabled"), True)
+        use_pushplus = bool(scheme_mp_on and pushplus_enabled and pushplus_token)
+        use_wechat_mp = bool(
+            scheme_mp_on
+            and wechat_mp_enabled
+            and wechat_mp_appid
+            and wechat_mp_secret
+            and wechat_mp_tpl_id
+            and wechat_mp_openids
+        )
+
+        scheme_mini_on = _as_bool(scheme.get("mini_enabled"), True)
+        use_wx_mini = bool(
+            scheme_mini_on
+            and wx_mini_enabled
+            and wx_mini_appid
+            and wx_mini_secret
+            and wx_mini_tpl_id
+            and wx_mini_openids
+        )
+        use_custom_wh = bool(scheme_mini_on and custom_wh_enabled and custom_wh_url)
+        use_local_wechat = _as_bool(scheme.get("wechat_enabled"), False)
+
+        if not any([
+            dingtalk_webhook,
+            use_bark,
+            use_wxpusher,
+            use_pushplus,
+            use_wechat_mp,
+            use_wx_mini,
+            use_custom_wh,
+            use_local_wechat,
+        ]):
+            logger.debug("方案 [%s] 未启用任何可用通知渠道，仅入库展示", scheme.get("name"))
+            return
+
+        for product in products:
+            if not self.running and not allow_when_stopped:
+                break
+
+            try:
+                product_title = self._clean_display_text(product.get("article_title"), "未命名好价")[:90]
+                price_text = self.format_price_text(product)
+                mall = self._clean_display_text(product.get("article_mall"), "精选渠道")
+                product_time = self.format_product_time(product)
+                sent_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                article_url = product.get("article_url", "")
+                pic_url = self.normalize_image_url(self.get_product_image_url(product))
+                source_tag = product.get("source", "smzdm")
+                matched_kw = product.get("matched_keyword", "")
+                db_id = product.get("db_id") or 0
+
+                card_title = f"【{price_text}】{product_title[:36]}"
+                message_parts = [
+                    f"### {product_title}",
+                    "",
+                    f"- **到手价**: {price_text}",
+                    f"- **来源渠道**: {mall}",
+                    f"- **命中词**: {matched_kw}" if matched_kw else "",
+                    f"- **发布时间**: {product_time}" if product_time else "",
+                ]
+                message_parts = [line for line in message_parts if line != ""]
+
+                public_image_url = ""
+                if pic_url and dingtalk_webhook:
+                    public_image_url = await self.get_dingtalk_image_url(pic_url)
+                    if public_image_url:
+                        message_parts.append("")
+                        message_parts.append(f"![商品图片]({public_image_url})")
+
+                if article_url:
                     message_parts.append("")
+                    message_parts.append(f"[👉 立即前往领券/下单]({article_url})")
 
-                    public_image_url = ""
-                    wechat_image_path = ""
-                    if pic_url:
-                        public_image_url = await self.get_dingtalk_image_url(pic_url)
-                        if public_image_url:
-                            logger.info("Product image public URL: %s", public_image_url)
-                            message_parts.append(f"![商品图片]({public_image_url})")
-                            message_parts.append("")
+                markdown_body = "\n".join(message_parts)
+                context = {
+                    "id": str(product.get("article_id", "")),
+                    "title": product_title,
+                    "price": price_text,
+                    "price_num": product.get("parsed_price"),
+                    "mall": mall,
+                    "source": source_tag,
+                    "time": product_time or sent_time,
+                    "scheme": scheme.get("name", ""),
+                    "keyword": matched_kw,
+                }
 
-                    if pic_url and scheme.get('wechat_enabled'):
-                        wechat_image_path = await self.get_wechat_image_path(pic_url)
-                        if wechat_image_path:
-                            logger.info("Product image cached for WeChat: %s", wechat_image_path)
+                sent_any = False
 
-                    card_text = "\n".join(message_parts)
-                    sent_success = False
+                # 1. Bark (iPhone)
+                if use_bark:
+                    bark_body = f"💰 {price_text} | {mall}\n🎯 方案: {scheme.get('name', '')}"
+                    ok, err_msg = await self.bark_notifier.send(
+                        bark_url_or_keys=bark_target,
+                        title=product_title,
+                        body=bark_body,
+                        click_url=article_url,
+                        icon_url=pic_url,
+                        group=bark_group,
+                        level=bark_level,
+                        sound=bark_sound,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "bark", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
 
-                    webhook = scheme.get('dingtalk_webhook') or global_webhook
-                    if webhook:
-                        secret = scheme.get('dingtalk_secret') or self.db.get_config('dingtalk_secret') or ''
-                        success = await self.notifier.send_message(
-                            webhook_url=webhook,
-                            message=card_text,
-                            secret=secret,
-                            message_type='actionCard',
-                            title=card_title,
-                            single_title='查看商品详情',
-                            single_url=article_url if article_url else "https://www.smzdm.com",
-                        )
-                        self.db.add_notification_log(
-                            scheme['id'],
-                            product.get('db_id'),
-                            'dingtalk',
-                            'success' if success else 'failed',
-                            '' if success else 'send failed',
-                        )
-                        sent_success = sent_success or success
+                # 2. 钉钉机器人
+                if dingtalk_webhook:
+                    ok = await self.notifier.send_message(
+                        webhook_url=dingtalk_webhook,
+                        message=markdown_body,
+                        secret=dingtalk_secret,
+                        message_type="actionCard",
+                        title=card_title,
+                        single_title="立即去领试用 / 查看好价",
+                        single_url=article_url or "https://www.smzdm.com",
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "dingtalk", "success" if ok else "failed", "" if ok else "send failed")
+                    sent_any = sent_any or ok
 
-                    if scheme.get('wechat_enabled'):
-                        wechat_text = "\n".join([
-                            product_title,
-                            f"价格: {price_text}",
-                            f"商城: {mall}",
-                            f"SMZDM时间: {product_time}" if product_time else "",
-                            f"发送时间: {sent_time}",
-                            f"链接: {article_url}" if article_url else "",
-                        ]).strip()
-                        success = await self.wechat_notifier.send_message(
-                            conversation_id=str(scheme.get('wechat_targets') or ''),
-                            text=wechat_text,
-                            media_path=wechat_image_path,
-                        )
-                        self.db.add_notification_log(
-                            scheme['id'],
-                            product.get('db_id'),
-                            'wechat',
-                            'success' if success else 'failed',
-                            '' if success else 'send failed',
-                        )
-                        sent_success = sent_success or success
+                # 3. 公众号 - WxPusher
+                if use_wxpusher:
+                    ok = await self.wxpusher_notifier.send_markdown(
+                        app_token=wxpusher_token,
+                        title=card_title,
+                        text=markdown_body,
+                        uid=wxpusher_uid,
+                        url=article_url,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "wxpusher", "success" if ok else "failed", "" if ok else "send failed")
+                    sent_any = sent_any or ok
 
-                        if not success and not self._wechat_alert_sent:
-                            self._wechat_alert_sent = True
-                            webhook = scheme.get('dingtalk_webhook') or global_webhook
-                            if webhook:
-                                secret = scheme.get('dingtalk_secret') or self.db.get_config('dingtalk_secret') or ''
-                                try:
-                                    await self.notifier.send_text(
-                                        webhook_url=webhook,
-                                        content="⚠️ 微信通知已失效，请重新扫码登录微信clawbot",
-                                        secret=secret,
-                                    )
-                                except Exception:
-                                    logger.debug("Failed to send DingTalk alert for WeChat failure", exc_info=True)
-                        elif success:
-                            self._wechat_alert_sent = False
+                # 4. 公众号 - PushPlus
+                if use_pushplus:
+                    ok, err_msg = await self.pushplus_notifier.send_markdown(
+                        token=pushplus_token,
+                        title=card_title,
+                        content=markdown_body,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "pushplus", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
 
-                    if scheme.get('wxpusher_enabled'):
-                        wxpusher_token = scheme.get('wxpusher_app_token') or global_wxpusher_token
-                        wxpusher_uid = scheme.get('wxpusher_uid') or global_wxpusher_uid
-                        if wxpusher_token and wxpusher_uid:
-                            wxpusher_markdown = "\n".join(message_parts)
-                            wxpusher_summary = f"{product_title} {price_text}"
-                            success = await self.wxpusher_notifier.send_markdown(
-                                app_token=wxpusher_token,
-                                title=wxpusher_summary,
-                                text=wxpusher_markdown,
-                                uid=wxpusher_uid,
-                                url=article_url if article_url else "",
-                            )
-                            self.db.add_notification_log(
-                                scheme['id'],
-                                product.get('db_id'),
-                                'wxpusher',
-                                'success' if success else 'failed',
-                                '' if success else 'send failed',
-                            )
-                            sent_success = sent_success or success
+                # 5. 公众号 - 自有官方模板消息
+                if use_wechat_mp:
+                    ok, err_msg = await self.wx_cloud_notifier.send_mp_template(
+                        appid=wechat_mp_appid,
+                        secret=wechat_mp_secret,
+                        template_id=wechat_mp_tpl_id,
+                        openids=wechat_mp_openids,
+                        context=context,
+                        click_url=article_url,
+                        data_template_json=wechat_mp_data_tpl,
+                        mini_appid=wechat_mp_mini_appid,
+                        mini_page=wechat_mp_mini_page,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "wechat_mp", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
 
-                    if sent_success:
-                        self.db.mark_as_notified(product.get('db_id'))
-                        logger.info("Product notification sent: %s", product_title[:30])
-                    else:
-                        logger.error("Product notification failed: %s", product_title[:30])
+                # 6. 小程序 - 官方订阅消息
+                if use_wx_mini:
+                    ok, err_msg = await self.wx_cloud_notifier.send_mini_subscribe(
+                        appid=wx_mini_appid,
+                        secret=wx_mini_secret,
+                        template_id=wx_mini_tpl_id,
+                        openids=wx_mini_openids,
+                        context=context,
+                        page=wx_mini_page,
+                        click_url=article_url,
+                        data_template_json=wx_mini_data_tpl,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "wx_mini", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
 
-                    await asyncio.sleep(1)
+                # 7. 小程序 - 自有云函数 / 后端 Webhook
+                if use_custom_wh:
+                    wh_payload = {
+                        "event": "new_deal",
+                        "sent_at": sent_time,
+                        "scheme": {
+                            "id": scheme["id"],
+                            "name": scheme.get("name", ""),
+                            "category": scheme.get("category", "custom"),
+                        },
+                        "deal": {
+                            **context,
+                            "url": article_url,
+                            "image_url": pic_url,
+                        },
+                    }
+                    ok, err_msg = await self.custom_webhook_notifier.send_event(
+                        webhook_url=custom_wh_url,
+                        payload=wh_payload,
+                        secret=custom_wh_secret,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "custom_webhook", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
 
-                except Exception as e:
-                    logger.error("Single product notification failed: %s", e)
-                    continue
+                # 8. 本地微信桥接（兼容保留）
+                if use_local_wechat:
+                    wechat_image_path = await self.get_wechat_image_path(pic_url) if pic_url else ""
+                    wechat_text = "\n".join(filter(None, [
+                        product_title,
+                        f"价格: {price_text}",
+                        f"渠道: {mall}",
+                        f"时间: {product_time}",
+                        f"链接: {article_url}" if article_url else "",
+                    ]))
+                    ok = await self.wechat_notifier.send_message(
+                        conversation_id=str(scheme.get("wechat_targets") or ""),
+                        text=wechat_text,
+                        media_path=wechat_image_path,
+                    )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "wechat", "success" if ok else "failed", "" if ok else "send failed")
+                    sent_any = sent_any or ok
 
-        except Exception as e:
-            logger.error("Send notifications failed: %s", e)
+                if sent_any and db_id:
+                    self.db.mark_as_notified(db_id)
+
+                await asyncio.sleep(0.5)
+            except Exception as exc:
+                logger.error("单条商品通知发送异常: %s", exc)
 
     async def start_monitoring(self):
-        """Start all active scheme tasks."""
+        """启动所有激活方案的后台轮询任务。"""
         self.running = True
         self.keyword_semaphore = asyncio.Semaphore(self.max_concurrency)
-        logger.info("Monitor system started")
+        logger.info("好价与羊毛监控引擎已启动")
 
         schemes = self.db.get_schemes()
-        active_schemes = [s for s in schemes if s['is_active']]
+        active_schemes = [s for s in schemes if s["is_active"]]
 
         if not active_schemes:
-            logger.warning("No active schemes found")
+            logger.info("当前暂无启用的监控方案")
             self.running = False
             return
 
         for scheme in active_schemes:
-            task = asyncio.create_task(self.monitor_scheme(scheme['id']))
-            self.tasks[scheme['id']] = task
-            logger.info("Started scheme monitor: %s", scheme['name'])
+            task = asyncio.create_task(self.monitor_scheme(scheme["id"]))
+            self.tasks[scheme["id"]] = task
+            logger.info("已挂载监控方案: %s", scheme["name"])
 
         try:
             while self.running and self.tasks:
@@ -529,12 +797,11 @@ class SMZDMMonitor:
             await self.stop_monitoring()
 
     async def stop_monitoring(self):
-        """Stop all scheme tasks and close resources."""
+        """幂等停止所有监控任务并释放连接池。"""
         if not self.running and not self.tasks:
-            logger.debug("stop_monitoring called but already stopped; skipping")
             return
         self.running = False
-        logger.info("Stopping monitor system")
+        logger.info("正在停止监控引擎...")
 
         for task in self.tasks.values():
             task.cancel()
@@ -544,60 +811,48 @@ class SMZDMMonitor:
 
         self.tasks.clear()
         await self.notifier.close()
+        await self.bark_notifier.close()
+        await self.pushplus_notifier.close()
+        await self.wx_cloud_notifier.close()
+        await self.custom_webhook_notifier.close()
+        await self.wxpusher_notifier.close()
         await self.wechat_notifier.close()
         await self.image_cache.close()
-        logger.info("Monitor system stopped")
+        logger.info("监控引擎已停止")
 
     async def restart_scheme(self, scheme_id: int):
-        """Restart one scheme task."""
+        """重启单个监控方案任务。"""
         old_task = self.tasks.pop(scheme_id, None)
         if old_task and not old_task.done():
             old_task.cancel()
             await asyncio.gather(old_task, return_exceptions=True)
 
-        if self.running:
+        scheme = self.db.get_scheme(scheme_id)
+        if self.running and scheme and scheme.get("is_active"):
             task = asyncio.create_task(self.monitor_scheme(scheme_id))
             self.tasks[scheme_id] = task
-            logger.info("Restarted scheme monitor: %s", scheme_id)
+            logger.info("已重启监控方案: %s", scheme["name"])
 
-    def get_status(self) -> Dict:
-        """Return monitor status."""
+    def get_status(self) -> Dict[str, Any]:
+        """返回监控运行状态快照。"""
         schemes = self.db.get_schemes()
-        status = {
-            'running': self.running,
-            'total_schemes': len(schemes),
-            'active_schemes': len([s for s in schemes if s['is_active']]),
-            'running_tasks': len(self.tasks),
-            'schemes': []
+        status: Dict[str, Any] = {
+            "running": self.running,
+            "total_schemes": len(schemes),
+            "active_schemes": len([s for s in schemes if s["is_active"]]),
+            "running_tasks": len(self.tasks),
+            "schemes": [],
         }
 
         for scheme in schemes:
-            scheme_status = {
-                'id': scheme['id'],
-                'name': scheme['name'],
-                'is_active': scheme['is_active'],
-                'is_running': scheme['id'] in self.tasks,
-                'keywords_count': len(self.db.get_keywords(scheme['id'])),
-                'notification_stats': self.db.get_notification_stats(scheme['id'])
-            }
-            status['schemes'].append(scheme_status)
+            status["schemes"].append({
+                "id": scheme["id"],
+                "name": scheme["name"],
+                "category": scheme.get("category", "custom"),
+                "is_active": scheme["is_active"],
+                "is_running": scheme["id"] in self.tasks,
+                "keywords_count": len(self.db.get_keywords(scheme["id"])),
+                "notification_stats": self.db.get_notification_stats(scheme["id"]),
+            })
 
         return status
-
-async def main():
-    """Run monitor from CLI."""
-    monitor = SMZDMMonitor()
-    
-    try:
-        await monitor.start_monitoring()
-    except KeyboardInterrupt:
-        logger.info("monitor interrupted")
-    except Exception as e:
-        logger.error(f"??????: {e}")
-    finally:
-        await monitor.stop_monitoring()
-
-if __name__ == "__main__":
-    asyncio.run(main())
-
-

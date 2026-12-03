@@ -63,6 +63,9 @@ Thumbs.db
 # Configuration files with sensitive data
 secret.py
 config.py
+.env
+.env.*
+!.env.example
 
 # Test files
 test.db
