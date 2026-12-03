@@ -32,6 +32,34 @@
 
 ## 🚀 一键 Docker 部署
 
+### 方式一：直接拉取预编译镜像（推荐 NAS / 1Panel / 免编译秒装）
+
+仓库已配置 GitHub Actions 自动构建 `linux/amd64` 与 `linux/arm64` 双架构镜像并发布至 GHCR，无需克隆源码即可运行（详见 [docker-compose.ghcr.yml](./docker-compose.ghcr.yml)）：
+
+```yaml
+services:
+  wool-monitor:
+    image: ghcr.io/iguanggg/wool-deal-monitor:latest
+    container_name: baby-wool-monitor
+    restart: unless-stopped
+    ports:
+      - "18080:18080"
+    environment:
+      - TZ=Asia/Shanghai
+      - INIT_PRESET_CATEGORY=baby_trial   # baby_trial | all | none
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+```
+
+直接保存为 `docker-compose.yml` 后执行：
+
+```bash
+docker compose up -d
+```
+
+### 方式二：克隆源码本地构建（适合二次开发或自定义内置模板）
+
 ```bash
 # 1. 复制环境变量配置（可选）
 cp .env.example .env

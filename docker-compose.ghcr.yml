@@ -1,0 +1,20 @@
+# 免源码、免本地编译部署模板（直接拉取 GitHub Actions 自动构建的 amd64/arm64 镜像）
+# 适合直接粘贴到群晖 / 飞牛 fnOS / 极空间 / 1Panel / Portainer 中一键启动
+services:
+  wool-monitor:
+    image: ghcr.io/iguanggg/wool-deal-monitor:latest
+    container_name: baby-wool-monitor
+    restart: unless-stopped
+    ports:
+      - "${PORT:-18080}:18080"
+    environment:
+      - TZ=Asia/Shanghai
+      - HOST=0.0.0.0
+      - PORT=18080
+      # 首次启动自动导入的预设分类: baby_trial (默认母婴试用) | all (内置5大品类全开) | none
+      - INIT_PRESET_CATEGORY=${INIT_PRESET_CATEGORY:-baby_trial}
+      - SMZDM_MONITOR_CONCURRENCY=${SMZDM_MONITOR_CONCURRENCY:-3}
+      - ADMIN_API_TOKEN=${ADMIN_API_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
