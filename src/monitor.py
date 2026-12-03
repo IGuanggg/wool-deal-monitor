@@ -32,6 +32,7 @@ from .notifiers_ext import (
     WeChatCloudAPINotifier,
 )
 from .hxm5_crawler import Hxm5Crawler
+from .rebate_converter import RebateConverter
 from .wechat_notifier import WeChatNotifier
 from .wxpusher_notifier import WxPusherNotifier
 from .xianbao_crawler import XianbaoAggregator, matches_text_rules, parse_deal_price
@@ -64,6 +65,7 @@ class SMZDMMonitor:
         )
         self.wxpusher_notifier = WxPusherNotifier()
         self.xianbao_aggregator = XianbaoAggregator()
+        self.rebate_converter = RebateConverter()
         self.image_cache = ImageCache(db_path=db_path)
         self.api_base_url = os.getenv("SMZDM_API_BASE_URL", "https://api.smzdm.com/v1/list")
         self.running = False
@@ -411,6 +413,49 @@ class SMZDMMonitor:
             logger.error("监控关键词 '%s' 异常: %s", keyword_data.get("keyword"), exc)
             return []
 
+    def _get_rebate_settings(self) -> Dict[str, str]:
+        raw = self.db.get_global_settings()
+        return {k: str(v.get("value") or "") for k, v in raw.items()}
+
+    @staticmethod
+    def _build_rebate_summary(product: Dict[str, Any]) -> str:
+        if not product.get("rebate_converted"):
+            return ""
+        parts: List[str] = []
+        amt = str(product.get("rebate_amount") or "").strip()
+        rate = str(product.get("rebate_rate") or "").strip()
+        if amt:
+            parts.append(f"预估返¥{amt}")
+        if rate:
+            rate_str = rate if rate.endswith("%") else f"{rate}%"
+            parts.append(f"比例{rate_str}")
+        if not parts:
+            parts.append(product.get("rebate_provider") or "已走返利")
+        return " · ".join(parts)
+
+    async def _apply_rebate_to_products(self, products: List[Dict[str, Any]]) -> None:
+        if not products:
+            return
+        cfg = self._get_rebate_settings()
+        if not _as_bool(cfg.get("rebate_enabled"), False):
+            return
+        for product in products:
+            try:
+                await self.rebate_converter.enrich_product_with_rebate(product, cfg)
+                summary = self._build_rebate_summary(product)
+                product["rebate_info"] = summary
+                db_id = product.get("db_id")
+                if db_id and product.get("article_url"):
+                    self.db.update_product_rebate(
+                        product_id=int(db_id),
+                        final_url=str(product["article_url"]),
+                        rebate_converted=bool(product.get("rebate_converted")),
+                        rebate_info=summary,
+                        updated_raw_data=product,
+                    )
+            except Exception as exc:
+                logger.warning("单条商品自动返利转链异常: %s", exc)
+
     async def scan_scheme_once(self, scheme_id: int, force_notify_initial: bool = False) -> Dict[str, Any]:
         """手动立即触发一次指定方案扫描（供 Web 后台「立即巡检」调用）。"""
         scheme = self.db.get_scheme(scheme_id)
@@ -439,6 +484,7 @@ class SMZDMMonitor:
                 all_new.extend(res)
 
         if all_new:
+            await self._apply_rebate_to_products(all_new)
             await self.send_notifications(scheme, all_new, allow_when_stopped=True)
         self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
         return {"scanned_keywords": len(keywords), "new_products": len(all_new)}
@@ -481,6 +527,7 @@ class SMZDMMonitor:
                             all_new_products.extend(result)
 
                     if all_new_products:
+                        await self._apply_rebate_to_products(all_new_products)
                         await self.send_notifications(scheme, all_new_products)
 
                     self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
@@ -607,6 +654,10 @@ class SMZDMMonitor:
                 product_time = self.format_product_time(product)
                 sent_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 article_url = product.get("article_url", "")
+                source_article_url = product.get("source_article_url", "")
+                rebate_converted = bool(product.get("rebate_converted"))
+                rebate_info = str(product.get("rebate_info") or "")
+                rebate_tpwd = str(product.get("rebate_tpwd") or "")
                 pic_url = self.normalize_image_url(self.get_product_image_url(product))
                 source_tag = product.get("source", "smzdm")
                 matched_kw = product.get("matched_keyword", "")
@@ -617,6 +668,8 @@ class SMZDMMonitor:
                     f"### {product_title}",
                     "",
                     f"- **到手价**: {price_text}",
+                    f"- **自购返利**: 💸 {rebate_info}" if rebate_converted and rebate_info else "",
+                    f"- **专属淘口令**: `{rebate_tpwd}`" if rebate_tpwd else "",
                     f"- **来源渠道**: {mall}",
                     f"- **命中词**: {matched_kw}" if matched_kw else "",
                     f"- **发布时间**: {product_time}" if product_time else "",
@@ -632,7 +685,10 @@ class SMZDMMonitor:
 
                 if article_url:
                     message_parts.append("")
-                    message_parts.append(f"[👉 立即前往领券/下单]({article_url})")
+                    btn_label = "👉 走我的返利领券下单" if rebate_converted else "👉 立即前往领券/下单"
+                    message_parts.append(f"[{btn_label}]({article_url})")
+                if source_article_url and source_article_url != article_url:
+                    message_parts.append(f"[查看原爆料凑单详情]({source_article_url})")
 
                 markdown_body = "\n".join(message_parts)
                 context = {
@@ -645,13 +701,22 @@ class SMZDMMonitor:
                     "time": product_time or sent_time,
                     "scheme": scheme.get("name", ""),
                     "keyword": matched_kw,
+                    "rebate_converted": rebate_converted,
+                    "rebate_info": rebate_info,
+                    "tpwd": rebate_tpwd,
                 }
 
                 sent_any = False
 
                 # 1. Bark (iPhone)
                 if use_bark:
-                    bark_body = f"💰 {price_text} | {mall}\n🎯 方案: {scheme.get('name', '')}"
+                    bark_lines = [f"💰 {price_text} | {mall}"]
+                    if rebate_converted:
+                        bark_lines.append(f"💸 已转我的返利 ({rebate_info or '点击直达'})")
+                    if rebate_tpwd:
+                        bark_lines.append(f"📋 淘口令已备好(长按复制): {rebate_tpwd}")
+                    bark_lines.append(f"🎯 方案: {scheme.get('name', '')}")
+                    bark_body = "\n".join(bark_lines)
                     ok, err_msg = await self.bark_notifier.send(
                         bark_url_or_keys=bark_target,
                         title=product_title,
@@ -661,6 +726,7 @@ class SMZDMMonitor:
                         group=bark_group,
                         level=bark_level,
                         sound=bark_sound,
+                        copy_text=rebate_tpwd,
                     )
                     if db_id:
                         self.db.add_notification_log(scheme["id"], db_id, "bark", "success" if ok else "failed", "" if ok else err_msg)
@@ -674,7 +740,7 @@ class SMZDMMonitor:
                         secret=dingtalk_secret,
                         message_type="actionCard",
                         title=card_title,
-                        single_title="立即去领试用 / 查看好价",
+                        single_title="💸 走我的返利领券下单" if rebate_converted else "立即去领试用 / 查看好价",
                         single_url=article_url or "https://www.smzdm.com",
                     )
                     if db_id:
@@ -846,6 +912,7 @@ class SMZDMMonitor:
         await self.custom_webhook_notifier.close()
         await self.wxpusher_notifier.close()
         await self.wechat_notifier.close()
+        await self.rebate_converter.close()
         await self.image_cache.close()
         logger.info("监控引擎已停止")
 

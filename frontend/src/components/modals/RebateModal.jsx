@@ -1,0 +1,431 @@
+import React, { useState, useEffect } from "react";
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
+import { Badge } from "@/components/ui/badge";
+import {
+  useGlobalSettings,
+  useUpdateSettings,
+  useConvertRebate,
+} from "@/helpers/api";
+import {
+  CircleDollarSign, Copy, ExternalLink, Sparkles, Wand2, Wrench,
+} from "lucide-react";
+import { toast } from "sonner";
+
+function asBool(v, fallback = false) {
+  if (v === undefined || v === null || v === "") return fallback;
+  return ["true", "1", "yes", "on"].includes(String(v).toLowerCase());
+}
+
+export default function RebateModal({ initialTab = "config", onClose }) {
+  const { data: settings } = useGlobalSettings();
+  const updateMut = useUpdateSettings();
+  const convertMut = useConvertRebate();
+
+  const [tab, setTab] = useState(initialTab);
+  const [washInput, setWashInput] = useState("");
+  const [washResult, setWashResult] = useState(null);
+
+  const [form, setForm] = useState({
+    rebate_enabled: false,
+    tb_pid: "",
+    tb_relation_id: "",
+    jd_union_id: "",
+    jd_union_position_id: "",
+    pdd_pid: "",
+    zhetaoke_appkey: "",
+    zhetaoke_sid: "",
+    dingdanxia_apikey: "",
+    jd_union_app_key: "",
+    jd_union_app_secret: "",
+    jd_union_site_id: "",
+    jd_union_sub_union_id: "",
+    custom_rebate_api_url: "",
+    custom_rebate_api_token: "",
+    custom_rebate_body_template: "",
+  });
+
+  useEffect(() => {
+    if (!settings) return;
+    const val = (k, def = "") => settings[k]?.value ?? def;
+    setForm({
+      rebate_enabled: asBool(val("rebate_enabled"), false),
+      tb_pid: val("tb_pid"),
+      tb_relation_id: val("tb_relation_id"),
+      jd_union_id: val("jd_union_id"),
+      jd_union_position_id: val("jd_union_position_id"),
+      pdd_pid: val("pdd_pid"),
+      zhetaoke_appkey: val("zhetaoke_appkey"),
+      zhetaoke_sid: val("zhetaoke_sid"),
+      dingdanxia_apikey: val("dingdanxia_apikey"),
+      jd_union_app_key: val("jd_union_app_key"),
+      jd_union_app_secret: val("jd_union_app_secret"),
+      jd_union_site_id: val("jd_union_site_id"),
+      jd_union_sub_union_id: val("jd_union_sub_union_id"),
+      custom_rebate_api_url: val("custom_rebate_api_url"),
+      custom_rebate_api_token: val("custom_rebate_api_token"),
+      custom_rebate_body_template: val("custom_rebate_body_template"),
+    });
+  }, [settings]);
+
+  async function handleSave(e) {
+    e.preventDefault();
+    try {
+      await updateMut.mutateAsync(form);
+      toast.success("自购返利转链配置已保存");
+      onClose();
+    } catch (err) {
+      toast.error(`保存失败：${err.message}`);
+    }
+  }
+
+  async function handleManualWash() {
+    if (!washInput.trim()) {
+      return toast.warning("请粘贴商品链接、淘口令或值得买/线报酷链接");
+    }
+    try {
+      const res = await convertMut.mutateAsync({
+        text: washInput.trim(),
+        override_config: { ...form, rebate_enabled: true },
+      });
+      setWashResult(res.data);
+      if (res.data?.converted) {
+        toast.success(res.message || "已成功转成你的专属返利链接！");
+      } else {
+        toast.info(res.message || "已完成剥壳解析");
+      }
+    } catch (err) {
+      toast.error(`转链失败：${err.message}`);
+    }
+  }
+
+  function copyText(txt, label = "内容") {
+    if (!txt) return;
+    navigator.clipboard.writeText(txt).then(
+      () => toast.success(`${label}已复制到剪贴板`),
+      () => toast.warning("复制失败，请手动选中复制")
+    );
+  }
+
+  return (
+    <Dialog open onOpenChange={(v) => { if (!v) onClose(); }}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <CircleDollarSign size={18} className="text-amber-500" />
+            自购高佣返利转链 & 在线洗链中心
+          </DialogTitle>
+          <DialogDescription>
+            抓取到值得买/线报酷优惠后，自动剥离原博主推广尾巴并转成你自己的淘宝/京东/拼多多返利链接再推送（Bark 还会自动附带可一键复制的返利淘口令）。
+          </DialogDescription>
+        </DialogHeader>
+
+        {/* Tabs */}
+        <div className="flex flex-wrap gap-2 border-b border-border pb-3">
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "config" ? "default" : "outline"}
+            onClick={() => setTab("config")}
+          >
+            <Sparkles size={14} /> 聚合转链配置（推荐）
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "advanced" ? "default" : "outline"}
+            onClick={() => setTab("advanced")}
+          >
+            <Wrench size={14} /> 京东官方直连 & 自定义接口
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={tab === "washer" ? "default" : "outline"}
+            onClick={() => setTab("washer")}
+          >
+            <Wand2 size={14} /> 在线手动洗链测试
+          </Button>
+        </div>
+
+        <form onSubmit={handleSave} className="flex flex-col gap-4">
+          {/* ==================== TAB 1: AGGREGATOR CONFIG ==================== */}
+          {tab === "config" && (
+            <div className="flex max-h-[430px] flex-col gap-3.5 overflow-y-auto pr-1">
+              <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                <div>
+                  <strong className="text-sm">开启抓取新品自动走我的返利</strong>
+                  <p className="text-xs text-muted-foreground">
+                    开启后，所有推送通知和列表点击都会优先替换为你的返利短链；若某商品无返利则自动平滑保留原链接，绝不丢单。
+                  </p>
+                </div>
+                <Switch
+                  checked={form.rebate_enabled}
+                  onCheckedChange={(v) => setForm({ ...form, rebate_enabled: v })}
+                />
+              </div>
+
+              {/* 推广位 ID */}
+              <div className="rounded-lg border border-border bg-muted/15 p-3">
+                <strong className="text-xs text-muted-foreground">第一步：填写你在各联盟的推广位 ID（按需填写）</strong>
+                <div className="mt-2 grid grid-cols-2 gap-2.5">
+                  <div className="grid gap-1">
+                    <Label className="text-xs">淘宝联盟三段式 PID</Label>
+                    <Input
+                      value={form.tb_pid}
+                      onChange={(e) => setForm({ ...form, tb_pid: e.target.value })}
+                      placeholder="mm_123456_7890_11111"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">京东联盟数字 UnionID</Label>
+                    <Input
+                      value={form.jd_union_id}
+                      onChange={(e) => setForm({ ...form, jd_union_id: e.target.value })}
+                      placeholder="例如: 1002345678（京粉个人中心查看）"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">拼多多推广位 PID（选填）</Label>
+                    <Input
+                      value={form.pdd_pid}
+                      onChange={(e) => setForm({ ...form, pdd_pid: e.target.value })}
+                      placeholder="例如: 8735184_70977074"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">京东子推广位 positionId（选填）</Label>
+                    <Input
+                      value={form.jd_union_position_id}
+                      onChange={(e) => setForm({ ...form, jd_union_position_id: e.target.value })}
+                      placeholder="留空自动走默认推广位"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* 折淘客 / 订单侠 */}
+              <div className="rounded-lg border border-border bg-muted/15 p-3">
+                <div className="flex items-center justify-between">
+                  <strong className="text-xs text-muted-foreground">
+                    第二步：配置聚合转链平台密钥（二选一即可，解决个人难申请阿里妈妈高级接口的问题）
+                  </strong>
+                  <Badge variant="secondary" className="text-[10px]">个人零门槛</Badge>
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-2 gap-2.5">
+                  <div className="grid gap-1">
+                    <Label className="text-xs">折淘客 AppKey（支持淘宝 + 京东免审）</Label>
+                    <Input
+                      value={form.zhetaoke_appkey}
+                      onChange={(e) => setForm({ ...form, zhetaoke_appkey: e.target.value })}
+                      placeholder="zhetaoke.com 免费获取"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">折淘客淘宝授权 SID（转淘宝必填）</Label>
+                    <Input
+                      value={form.zhetaoke_sid}
+                      onChange={(e) => setForm({ ...form, zhetaoke_sid: e.target.value })}
+                      placeholder="折淘客后台授权淘宝号后生成的 SID"
+                    />
+                  </div>
+                  <div className="col-span-2 grid gap-1 border-t border-border pt-2">
+                    <Label className="text-xs">或：订单侠 ApiKey（支持淘宝 U先隐藏券 + 京东自动配券 + 拼多多）</Label>
+                    <Input
+                      value={form.dingdanxia_apikey}
+                      onChange={(e) => setForm({ ...form, dingdanxia_apikey: e.target.value })}
+                      placeholder="dingdanxia.com 个人中心获取 ApiKey（选填）"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== TAB 2: OFFICIAL JD & CUSTOM API ==================== */}
+          {tab === "advanced" && (
+            <div className="flex max-h-[430px] flex-col gap-3.5 overflow-y-auto pr-1">
+              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/15 p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <strong className="text-sm">京东联盟（京粉）官方开放平台直连</strong>
+                    <p className="text-xs text-muted-foreground">
+                      如你在 union.jd.com 已创建网站/APP 应用，填入后京东商品将优先走官方接口直接转链，零第三方依赖。
+                    </p>
+                  </div>
+                  <Badge variant="outline">官方 0 抽成</Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid gap-1">
+                    <Label className="text-xs">京东联盟 AppKey</Label>
+                    <Input
+                      value={form.jd_union_app_key}
+                      onChange={(e) => setForm({ ...form, jd_union_app_key: e.target.value })}
+                      placeholder="AppKey"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">京东联盟 AppSecret</Label>
+                    <Input
+                      type="password"
+                      value={form.jd_union_app_secret}
+                      onChange={(e) => setForm({ ...form, jd_union_app_secret: e.target.value })}
+                      placeholder="AppSecret"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">备案网站/APP ID (siteId)</Label>
+                    <Input
+                      value={form.jd_union_site_id}
+                      onChange={(e) => setForm({ ...form, jd_union_site_id: e.target.value })}
+                      placeholder="推广管理中的网站ID"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">自定义 subUnionId（选填）</Label>
+                    <Input
+                      value={form.jd_union_sub_union_id}
+                      onChange={(e) => setForm({ ...form, jd_union_sub_union_id: e.target.value })}
+                      placeholder="需已开通 subUnionId 权限"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/15 p-3">
+                <div>
+                  <strong className="text-sm">自定义万能转链 API（对接青龙返利机器人 / 好单库 / 维易）</strong>
+                  <p className="text-xs text-muted-foreground">
+                    如果你已有自建返利服务，填入 HTTP POST 接口即可自动把剥壳后的电商链接交由你的接口转链。
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <Input
+                    value={form.custom_rebate_api_url}
+                    onChange={(e) => setForm({ ...form, custom_rebate_api_url: e.target.value })}
+                    placeholder="https://your-rebate-bot.example.com/api/convert"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <Input
+                      value={form.custom_rebate_api_token}
+                      onChange={(e) => setForm({ ...form, custom_rebate_api_token: e.target.value })}
+                      placeholder="Bearer Token（选填）"
+                    />
+                    <Input
+                      value={form.custom_rebate_body_template}
+                      onChange={(e) => setForm({ ...form, custom_rebate_body_template: e.target.value })}
+                      placeholder='JSON模板 如 {"url":"{url}","platform":"{platform}"}'
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== TAB 3: MANUAL LINK WASHER ==================== */}
+          {tab === "washer" && (
+            <div className="flex flex-col gap-3">
+              <p className="text-xs text-muted-foreground">
+                粘贴任意 **淘宝/天猫链接、淘口令、京东短链 (`u.jd.com`)、拼多多链接**，甚至是 **什么值得买 / 线报酷文章链接**，一键剥离别人的推广尾巴并洗成你自己的返利链接：
+              </p>
+              <div className="flex gap-2">
+                <Input
+                  value={washInput}
+                  onChange={(e) => setWashInput(e.target.value)}
+                  placeholder="粘贴商品链接、淘口令或值得买/线报酷链接..."
+                />
+                <Button
+                  type="button"
+                  disabled={convertMut.isPending}
+                  onClick={handleManualWash}
+                >
+                  <Wand2 size={15} /> {convertMut.isPending ? "洗链中..." : "一键转我返利"}
+                </Button>
+              </div>
+
+              {washResult && (
+                <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/20 p-3.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant={washResult.converted ? "success" : "secondary"}>
+                      {washResult.converted ? `✅ 已转返利 (${washResult.provider})` : "已剥壳还原"}
+                    </Badge>
+                    {washResult.platform && (
+                      <Badge variant="outline">平台: {washResult.platform.toUpperCase()}</Badge>
+                    )}
+                    {washResult.commission_amount && (
+                      <span className="font-semibold text-emerald-500">
+                        预估返利: ¥{washResult.commission_amount}
+                      </span>
+                    )}
+                    {washResult.commission_rate && (
+                      <span className="text-muted-foreground">
+                        佣金率: {washResult.commission_rate}%
+                      </span>
+                    )}
+                  </div>
+
+                  <p className="text-muted-foreground">{washResult.message}</p>
+
+                  {washResult.final_url && (
+                    <div className="flex items-center justify-between gap-2 rounded border border-border bg-background px-2.5 py-2">
+                      <span className="truncate font-mono">{washResult.final_url}</span>
+                      <div className="flex shrink-0 gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-xs"
+                          onClick={() => copyText(washResult.final_url, "返利链接")}
+                        >
+                          <Copy size={12} /> 复制
+                        </Button>
+                        {washResult.final_url.startsWith("http") && (
+                          <a
+                            href={washResult.final_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground"
+                          >
+                            直达购买 <ExternalLink size={12} />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {washResult.tpwd && (
+                    <div className="flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-2">
+                      <span className="truncate font-mono font-medium">专属淘口令: {washResult.tpwd}</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => copyText(washResult.tpwd, "专属淘口令")}
+                      >
+                        <Copy size={12} /> 复制口令
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <DialogFooter className="mt-1">
+            <Button type="button" variant="outline" onClick={onClose}>关闭</Button>
+            <Button type="submit" disabled={updateMut.isPending}>
+              {updateMut.isPending ? "保存中..." : "保存返利配置"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

@@ -399,3 +399,29 @@ export function useUpdateSettings() {
     },
   });
 }
+
+/* ==================== 自购返利转链 & 手动洗链 API ==================== */
+export function useConvertRebate() {
+  return useMutation({
+    mutationFn: ({ text, override_config }) =>
+      apiRequest("/api/rebate/convert", {
+        method: "POST",
+        body: JSON.stringify({ text, override_config }),
+      }),
+  });
+}
+
+export function useConvertProductRebate(schemeId) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (productId) =>
+      apiRequest(`/api/products/${productId}/convert-rebate`, {
+        method: "POST",
+      }),
+    onSuccess: () => {
+      if (schemeId) {
+        qc.invalidateQueries({ queryKey: ["scheme-detail", schemeId] });
+      }
+    },
+  });
+}
