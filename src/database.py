@@ -59,6 +59,10 @@ DEFAULT_GLOBAL_SETTINGS = [
     ("custom_webhook_secret", "", "自定义 Webhook HMAC 签名密钥（可选）"),
     # 自购高佣返利转链配置
     ("rebate_enabled", "false", "启用抓取好价自动转为个人返利链接"),
+    ("tbk_app_key", "", "淘宝联盟开放平台 AppKey（官方直连，免费零抽成）"),
+    ("tbk_app_secret", "", "淘宝联盟开放平台 AppSecret"),
+    ("tbk_site_id", "", "淘宝联盟备案网站 ID（PID 中间段）"),
+    ("tbk_adzone_id", "", "淘宝联盟推广位 ID（PID 最后一段，留空自动从 PID 推导）"),
     ("zhetaoke_appkey", "", "折淘客开放平台 AppKey（支持淘宝/京东聚合转链）"),
     ("zhetaoke_sid", "", "折淘客淘宝授权账户 SID"),
     ("dingdanxia_apikey", "", "订单侠开放平台 ApiKey（支持淘宝/京东/拼多多万能转链）"),

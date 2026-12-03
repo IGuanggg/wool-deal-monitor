@@ -396,6 +396,110 @@ class RebateConverter:
             logger.warning("京东联盟官方转链异常: %s", exc)
         return None
 
+    # ==================== 淘宝联盟官方直连（TOP API） ====================
+    TBK_API_URL = "https://eco.taobao.com/router/rest"
+
+    @staticmethod
+    def _tbk_sign(params: Dict[str, str], secret: str) -> str:
+        """TOP 网关签名：MD5(secret + 按 key 排序的 k+v + secret) 大写。"""
+        raw = secret + "".join(f"{k}{params[k]}" for k in sorted(params)) + secret
+        return hashlib.md5(raw.encode("utf-8")).hexdigest().upper()
+
+    @staticmethod
+    def _tbk_ids_from_pid(cfg: Dict[str, str]) -> Tuple[str, str]:
+        """从 mm_会员_站点_推广位 里推导 site_id / adzone_id。"""
+        pid = (cfg.get("tb_pid") or "").strip()
+        parts = pid.split("_")
+        site = (cfg.get("tbk_site_id") or "").strip()
+        adzone = (cfg.get("tbk_adzone_id") or "").strip()
+        if len(parts) == 4 and parts[0] == "mm":
+            site = site or parts[2]
+            adzone = adzone or parts[3]
+        return site, adzone
+
+    async def _tbk_call(
+        self,
+        method: str,
+        biz: Dict[str, Any],
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        app_key = (cfg.get("tbk_app_key") or "").strip()
+        app_secret = (cfg.get("tbk_app_secret") or "").strip()
+        if not (app_key and app_secret):
+            return None
+
+        params: Dict[str, str] = {
+            "app_key": app_key,
+            "method": method,
+            "format": "json",
+            "v": "2.0",
+            "sign_method": "md5",
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        for key, value in biz.items():
+            if value is None or value == "":
+                continue
+            params[key] = str(value)
+        params["sign"] = self._tbk_sign(params, app_secret)
+
+        session = await self._get_session()
+        try:
+            async with session.post(
+                self.TBK_API_URL, data=params, timeout=aiohttp.ClientTimeout(total=20)
+            ) as resp:
+                payload = await resp.json(content_type=None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("淘宝联盟接口请求异常 (%s): %s", method, exc)
+            return None
+
+        if isinstance(payload, dict) and payload.get("error_response"):
+            err = payload["error_response"] or {}
+            logger.warning(
+                "淘宝联盟接口报错 (%s): %s / %s",
+                method,
+                err.get("sub_code") or err.get("code"),
+                err.get("sub_msg") or err.get("msg"),
+            )
+        return payload if isinstance(payload, dict) else None
+
+    async def _convert_via_tbk_official(
+        self,
+        target: str,
+        platform: str,
+        cfg: Dict[str, str],
+    ) -> Optional[Dict[str, Any]]:
+        """淘宝联盟官方万能转链：零抽成、免费，需要 AppKey/AppSecret + 推广位。"""
+        if platform != "taobao":
+            return None
+        site_id, adzone_id = self._tbk_ids_from_pid(cfg)
+        if not adzone_id:
+            return None
+
+        item_id = extract_taobao_item_id(target)
+        biz: Dict[str, Any] = {"adzone_id": adzone_id, "platform": 2}
+        if site_id:
+            biz["site_id"] = site_id
+        if item_id:
+            biz["item_id"] = item_id
+        else:
+            biz["item_url"] = target
+
+        payload = await self._tbk_call("taobao.tbk.dg.general.link.convert", biz, cfg)
+        if not payload:
+            return None
+
+        click_url = _deep_find_first(payload, ("click_url", "coupon_share_url", "short_url", "shortUrl"))
+        if not click_url or not str(click_url).startswith("http"):
+            return None
+        return {
+            "rebate_url": click_url,
+            "tpwd": _deep_find_first(payload, ("model", "tpwd")) or "",
+            "commission_rate": _deep_find_first(payload, ("commission_rate", "income_rate")) or "",
+            "commission_amount": _deep_find_first(payload, ("commission_amount", "income_info")) or "",
+            "provider": "淘宝联盟官方",
+            "platform": "taobao",
+        }
+
     async def _convert_via_zhetaoke(
         self,
         target: str,
@@ -694,7 +798,10 @@ class RebateConverter:
                 or await self._convert_via_custom_api(unwrapped, plat, cfg)
             )
         else:
-            result = (
+            result = None
+            if plat == "taobao":
+                result = await self._convert_via_tbk_official(unwrapped, plat, cfg)
+            result = result or (
                 await self._convert_via_dingdanxia(unwrapped, plat, cfg)
                 or await self._convert_via_zhetaoke(unwrapped, plat, cfg)
                 or await self._convert_via_custom_api(unwrapped, plat, cfg)
@@ -772,6 +879,9 @@ class RebateConverter:
         jd_app_key = val("jd_union_app_key")
         jd_app_secret = val("jd_union_app_secret")
         jd_site_id = val("jd_union_site_id")
+
+        tbk_app_key = val("tbk_app_key")
+        tbk_app_secret = val("tbk_app_secret")
 
         custom_url = val("custom_rebate_api_url")
         custom_tpl = val("custom_rebate_body_template")
@@ -895,6 +1005,33 @@ class RebateConverter:
                 "status": "error",
                 "message": f"配置不完整，还缺少：{'、'.join(missing)}。",
             })
+
+        # 6.1 淘宝联盟官方直连格式校验
+        if tbk_app_key or tbk_app_secret:
+            if not (tbk_app_key and tbk_app_secret):
+                checks.append({
+                    "id": "combo_tbk_official",
+                    "name": "淘宝联盟官方直连完整度",
+                    "category": "format",
+                    "status": "error",
+                    "message": "AppKey 和 AppSecret 必须成对填写（淘宝开放平台 → 应用 → 查看密钥）。",
+                })
+            else:
+                checks.append({
+                    "id": "format_tbk_official",
+                    "name": "淘宝联盟官方直连",
+                    "category": "format",
+                    "status": "ok",
+                    "message": f"已配置 AppKey ({tbk_app_key[:6]}...)，推广位将从 PID 推导。",
+                })
+            if not tb_pid:
+                checks.append({
+                    "id": "combo_tbk_pid",
+                    "name": "淘宝联盟官方 · 推广位",
+                    "category": "format",
+                    "status": "error",
+                    "message": "缺少淘宝 PID，无法推导站点 ID 与推广位 ID，官方转链会用不了。",
+                })
 
         # 7. 自定义转链接口格式校验
         if custom_url:

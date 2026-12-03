@@ -48,6 +48,10 @@ export default function RebateModal({ initialTab = "config", onClose }) {
     jd_union_id: "",
     jd_union_position_id: "",
     pdd_pid: "",
+    tbk_app_key: "",
+    tbk_app_secret: "",
+    tbk_site_id: "",
+    tbk_adzone_id: "",
     zhetaoke_appkey: "",
     zhetaoke_sid: "",
     dingdanxia_apikey: "",
@@ -70,6 +74,10 @@ export default function RebateModal({ initialTab = "config", onClose }) {
       jd_union_id: val("jd_union_id"),
       jd_union_position_id: val("jd_union_position_id"),
       pdd_pid: val("pdd_pid"),
+      tbk_app_key: val("tbk_app_key"),
+      tbk_app_secret: val("tbk_app_secret"),
+      tbk_site_id: val("tbk_site_id"),
+      tbk_adzone_id: val("tbk_adzone_id"),
       zhetaoke_appkey: val("zhetaoke_appkey"),
       zhetaoke_sid: val("zhetaoke_sid"),
       dingdanxia_apikey: val("dingdanxia_apikey"),
@@ -213,6 +221,23 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                       value={form.tb_pid}
                       onChange={(e) => setForm({ ...form, tb_pid: e.target.value })}
                       placeholder="mm_123456_7890_11111"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">淘宝联盟官方 AppKey（推荐，零抽成）</Label>
+                    <Input
+                      value={form.tbk_app_key}
+                      onChange={(e) => setForm({ ...form, tbk_app_key: e.target.value })}
+                      placeholder="淘宝开放平台/联盟开放平台的 appkey"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">淘宝联盟官方 AppSecret</Label>
+                    <Input
+                      type="password"
+                      value={form.tbk_app_secret}
+                      onChange={(e) => setForm({ ...form, tbk_app_secret: e.target.value })}
+                      placeholder="与应用 AppKey 成对，留空则不启用官方直连"
                     />
                   </div>
                   <div className="grid gap-1">
