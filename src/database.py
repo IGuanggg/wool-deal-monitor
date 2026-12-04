@@ -46,6 +46,13 @@ DEFAULT_GLOBAL_SETTINGS = [
     ("wechat_mp_data_template", "", "公众号模板字段自定义 JSON（留空使用智能默认）"),
     ("wechat_mp_mini_appid", "", "公众号卡片关联跳转小程序 AppID（可选）"),
     ("wechat_mp_mini_page", "", "公众号卡片关联跳转小程序页面路径（可选）"),
+    # 飞书群自定义机器人（卡片 markdown，支持加粗/链接/按钮）
+    ("feishu_enabled", "false", "启用飞书群机器人推送"),
+    ("feishu_webhook", "", "飞书自定义机器人 Webhook URL"),
+    ("feishu_secret", "", "飞书机器人签名密钥（开启签名校验时填）"),
+    ("feishu_app_id", "", "飞书应用 AppID（走应用机器人直发时填）"),
+    ("feishu_app_secret", "", "飞书应用 AppSecret"),
+    ("feishu_chat_id", "", "飞书接收会话 chat_id（oc_ 开头）"),
     # 小程序推送（官方订阅消息 + 小程序云函数/后端 Webhook）
     ("wx_mini_enabled", "false", "启用微信小程序官方订阅消息"),
     ("wx_mini_appid", "", "微信小程序 AppID"),
@@ -59,6 +66,7 @@ DEFAULT_GLOBAL_SETTINGS = [
     ("custom_webhook_secret", "", "自定义 Webhook HMAC 签名密钥（可选）"),
     # 自购高佣返利转链配置
     ("rebate_enabled", "false", "启用抓取好价自动转为个人返利链接"),
+    ("rebate_skip_smzdm", "true", "跳过什么值得买转链（保留值得买原链接看凑单，专注转链线报源）"),
     ("tbk_app_key", "", "淘宝联盟开放平台 AppKey（官方直连，免费零抽成）"),
     ("tbk_app_secret", "", "淘宝联盟开放平台 AppSecret"),
     ("tbk_site_id", "", "淘宝联盟备案网站 ID（PID 中间段）"),
@@ -136,6 +144,9 @@ class DatabaseManager:
                 "wxpusher_uid": "TEXT DEFAULT ''",
                 "bark_enabled": "BOOLEAN DEFAULT 1",
                 "bark_url": "TEXT DEFAULT ''",
+                "feishu_enabled": "BOOLEAN DEFAULT 1",
+                "feishu_webhook": "TEXT DEFAULT ''",
+                "feishu_chat_id": "TEXT DEFAULT ''",
                 "mp_enabled": "BOOLEAN DEFAULT 1",
                 "mini_enabled": "BOOLEAN DEFAULT 1",
             })
@@ -255,6 +266,9 @@ class DatabaseManager:
         wxpusher_uid: str = "",
         bark_enabled: bool = True,
         bark_url: str = "",
+        feishu_enabled: bool = True,
+        feishu_webhook: str = "",
+        feishu_chat_id: str = "",
         mp_enabled: bool = True,
         mini_enabled: bool = True,
     ) -> int:
@@ -266,14 +280,17 @@ class DatabaseManager:
                     name, description, refresh_interval, category, dingtalk_webhook, dingtalk_secret,
                     wechat_enabled, wechat_account_id, wechat_targets,
                     wxpusher_enabled, wxpusher_app_token, wxpusher_uid,
-                    bark_enabled, bark_url, mp_enabled, mini_enabled
+                    bark_enabled, bark_url, feishu_enabled, feishu_webhook, feishu_chat_id,
+                    mp_enabled, mini_enabled
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 name, description, refresh_interval, category or "custom", dingtalk_webhook, dingtalk_secret,
                 int(bool(wechat_enabled)), wechat_account_id, wechat_targets,
                 int(bool(wxpusher_enabled)), wxpusher_app_token, wxpusher_uid,
-                int(bool(bark_enabled)), bark_url, int(bool(mp_enabled)), int(bool(mini_enabled)),
+                int(bool(bark_enabled)), bark_url,
+                int(bool(feishu_enabled)), feishu_webhook, feishu_chat_id,
+                int(bool(mp_enabled)), int(bool(mini_enabled)),
             ))
             return cursor.lastrowid
 
@@ -304,7 +321,9 @@ class DatabaseManager:
             "dingtalk_webhook", "dingtalk_secret",
             "wechat_enabled", "wechat_account_id", "wechat_targets",
             "wxpusher_enabled", "wxpusher_app_token", "wxpusher_uid",
-            "bark_enabled", "bark_url", "mp_enabled", "mini_enabled",
+            "bark_enabled", "bark_url",
+            "feishu_enabled", "feishu_webhook", "feishu_chat_id",
+            "mp_enabled", "mini_enabled",
             "updated_at",
         }
         for key in kwargs:
@@ -584,6 +603,32 @@ class DatabaseManager:
                 "success": row[1] or 0,
                 "failed": row[2] or 0,
             }
+
+    def get_recent_notification_logs(self, scheme_id: int, limit: int = 30) -> List[Dict]:
+        """获取方案最近的通知推送记录（含渠道类型、状态、错误信息及关联商品标题）"""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT
+                    l.id,
+                    l.scheme_id,
+                    l.product_id,
+                    l.notification_type,
+                    l.status,
+                    l.error_message,
+                    l.sent_at,
+                    p.article_title,
+                    p.article_price,
+                    p.article_url,
+                    p.rebate_converted
+                FROM notification_logs l
+                LEFT JOIN product_history p ON l.product_id = p.id
+                WHERE l.scheme_id = ?
+                ORDER BY l.sent_at DESC, l.id DESC
+                LIMIT ?
+            ''', (scheme_id, limit))
+            return [dict(row) for row in cursor.fetchall()]
 
     # 系统配置管理
     def get_config(self, config_key: str) -> Optional[str]:

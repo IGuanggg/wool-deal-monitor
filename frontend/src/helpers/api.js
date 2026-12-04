@@ -366,6 +366,16 @@ export function useTestWechatMP() {
   });
 }
 
+export function useTestFeishu() {
+  return useMutation({
+    mutationFn: (payload) =>
+      apiRequest("/api/test-feishu", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+  });
+}
+
 export function useTestWxMini() {
   return useMutation({
     mutationFn: (payload) =>

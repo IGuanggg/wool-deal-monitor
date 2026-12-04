@@ -43,6 +43,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
 
   const [form, setForm] = useState({
     rebate_enabled: false,
+    rebate_skip_smzdm: true,
     tb_pid: "",
     tb_relation_id: "",
     jd_union_id: "",
@@ -69,6 +70,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
     const val = (k, def = "") => settings[k]?.value ?? def;
     setForm({
       rebate_enabled: asBool(val("rebate_enabled"), false),
+      rebate_skip_smzdm: asBool(val("rebate_skip_smzdm", "true"), true),
       tb_pid: val("tb_pid"),
       tb_relation_id: val("tb_relation_id"),
       jd_union_id: val("jd_union_id"),
@@ -203,12 +205,25 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                 <div>
                   <strong className="text-sm">开启抓取新品自动走我的返利</strong>
                   <p className="text-xs text-muted-foreground">
-                    开启后，所有推送通知和列表点击都会优先替换为你的返利短链；若某商品无返利则自动平滑保留原链接，绝不丢单。
+                    开启后，线报屋 / 线报酷 / RSS 推送会自动剥壳提取直达商品链接并转为你的返利短链与专属淘口令，点一下即可领券下单；无返利商品也会直接给剥壳后的直达链接，无需二次进线报网。
                   </p>
                 </div>
                 <Switch
                   checked={form.rebate_enabled}
                   onCheckedChange={(v) => setForm({ ...form, rebate_enabled: v })}
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 p-3">
+                <div>
+                  <strong className="text-sm">跳过「什么值得买」自动转链（推荐开启）</strong>
+                  <p className="text-xs text-muted-foreground">
+                    保留什么值得买原文章链接方便查看凑单攻略与评论；仅对线报屋 / 线报酷 / RSS 自动剥壳直达并转返利（列表中仍可随时点单条「转返利」手动洗链）。
+                  </p>
+                </div>
+                <Switch
+                  checked={form.rebate_skip_smzdm}
+                  onCheckedChange={(v) => setForm({ ...form, rebate_skip_smzdm: v })}
                 />
               </div>
 
@@ -389,7 +404,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
           {tab === "washer" && (
             <div className="flex flex-col gap-3">
               <p className="text-xs text-muted-foreground">
-                粘贴任意淘宝/天猫链接、淘口令、京东短链 (`u.jd.com`)、拼多多链接，甚至是值得买/线报酷文章链接，一键剥离别人的推广尾巴并洗成你自己的返利链接：
+                粘贴任意淘宝/天猫链接、淘口令、京东短链 (`u.jd.com`)、拼多多链接，甚至是值得买/线报酷/线报屋整段线报文案，一键剥离别人的推广尾巴并洗成你自己的返利链接：
               </p>
               <div className="flex gap-2">
                 <Input

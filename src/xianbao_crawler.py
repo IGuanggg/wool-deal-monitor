@@ -211,10 +211,17 @@ class XianbaoAggregator:
             pub_time = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
 
         pic = strip_html(item.get("pic") or item.get("image") or item.get("thumb") or "")
+        raw_content = unescape(
+            " ".join(
+                str(item.get(k) or "")
+                for k in ("content", "yuanwen", "html", "shorturl", "desc")
+            )
+        ).strip()
 
         return {
             "article_id": f"xb_{raw_id}",
             "article_title": title,
+            "raw_content": raw_content[:4000],
             "article_price": price_display,
             "parsed_price": parsed_price,
             "article_mall": mall,

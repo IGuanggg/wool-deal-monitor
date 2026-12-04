@@ -29,6 +29,9 @@ const DEFAULT_SCHEME = {
   bark_url: "",
   dingtalk_webhook: "",
   dingtalk_secret: "",
+  feishu_enabled: true,
+  feishu_webhook: "",
+  feishu_chat_id: "",
   wxpusher_enabled: true,
   wxpusher_app_token: "",
   wxpusher_uid: "",
@@ -46,12 +49,18 @@ export default function SchemeModal({ mode, initial, onSubmit, onClose }) {
     ...DEFAULT_SCHEME,
     ...(initial || {}),
     bark_enabled: initial?.bark_enabled === undefined ? true : Boolean(initial.bark_enabled),
+    feishu_enabled: initial?.feishu_enabled === undefined ? true : Boolean(initial.feishu_enabled),
     wxpusher_enabled: initial?.wxpusher_enabled === undefined ? true : Boolean(initial.wxpusher_enabled),
     mp_enabled: initial?.mp_enabled === undefined ? true : Boolean(initial.mp_enabled),
     mini_enabled: initial?.mini_enabled === undefined ? true : Boolean(initial.mini_enabled),
   });
   const [showCustomOverride, setShowCustomOverride] = useState(
-    Boolean(initial?.bark_url || initial?.dingtalk_webhook)
+    Boolean(
+      initial?.bark_url
+      || initial?.dingtalk_webhook
+      || initial?.feishu_chat_id
+      || initial?.feishu_webhook
+    )
   );
 
   const title = isCreate ? "新建监控方案" : "编辑监控方案";
@@ -68,6 +77,9 @@ export default function SchemeModal({ mode, initial, onSubmit, onClose }) {
       bark_url: showCustomOverride ? String(form.bark_url || "").trim() : "",
       dingtalk_webhook: showCustomOverride ? String(form.dingtalk_webhook || "").trim() : "",
       dingtalk_secret: showCustomOverride ? String(form.dingtalk_secret || "").trim() : "",
+      feishu_enabled: Boolean(form.feishu_enabled),
+      feishu_chat_id: showCustomOverride ? String(form.feishu_chat_id || "").trim() : "",
+      feishu_webhook: showCustomOverride ? String(form.feishu_webhook || "").trim() : "",
       wxpusher_enabled: Boolean(form.wxpusher_enabled),
       mp_enabled: Boolean(form.mp_enabled),
       mini_enabled: Boolean(form.mini_enabled),
@@ -157,6 +169,13 @@ export default function SchemeModal({ mode, initial, onSubmit, onClose }) {
                 />
               </label>
               <label className="flex items-center justify-between rounded-md border border-border bg-background/60 px-3 py-1.5">
+                <span>🐦 飞书推送</span>
+                <Switch
+                  checked={Boolean(form.feishu_enabled)}
+                  onCheckedChange={(v) => setForm({ ...form, feishu_enabled: v })}
+                />
+              </label>
+              <label className="flex items-center justify-between rounded-md border border-border bg-background/60 px-3 py-1.5">
                 <span>📢 公众号推送</span>
                 <Switch
                   checked={Boolean(form.mp_enabled)}
@@ -172,8 +191,8 @@ export default function SchemeModal({ mode, initial, onSubmit, onClose }) {
                   onCheckedChange={(v) => setForm({ ...form, mini_enabled: v })}
                 />
               </label>
-              <label className="flex items-center justify-between rounded-md border border-border bg-background/60 px-3 py-1.5">
-                <span>🔧 单独覆盖 Bark/钉钉</span>
+              <label className="col-span-2 flex items-center justify-between rounded-md border border-border bg-background/60 px-3 py-1.5">
+                <span>🔧 方案级单独分群 / 覆盖（Bark / 飞书分群 / 钉钉）</span>
                 <Switch
                   checked={showCustomOverride}
                   onCheckedChange={setShowCustomOverride}
@@ -183,6 +202,16 @@ export default function SchemeModal({ mode, initial, onSubmit, onClose }) {
 
             {showCustomOverride && (
               <div className="mt-3 grid gap-2 border-t border-border pt-3">
+                <Input
+                  value={form.feishu_chat_id || ""}
+                  onChange={(e) => setForm({ ...form, feishu_chat_id: e.target.value })}
+                  placeholder="本方案专属飞书接收群 Chat ID（oc_...，多方案分群用，留空走全局）"
+                />
+                <Input
+                  value={form.feishu_webhook || ""}
+                  onChange={(e) => setForm({ ...form, feishu_webhook: e.target.value })}
+                  placeholder="本方案专属飞书群机器人 Webhook（留空走全局）"
+                />
                 <Input
                   value={form.bark_url || ""}
                   onChange={(e) => setForm({ ...form, bark_url: e.target.value })}

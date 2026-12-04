@@ -22,21 +22,55 @@ import json
 import logging
 import re
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
 
 logger = logging.getLogger(__name__)
+_CST = timezone(timedelta(hours=8))
 
 # 识别各大电商域名与淘口令正则
+_HREF_URL_RE = re.compile(r"""href\s*=\s*['"](https?://[^'"]+)['"]""", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s<>\"'()（）【】\[\]]+")
-_TPWD_RE = re.compile(r"([￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧ktr/(][0-9A-Za-z]{8,14}[￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧/)])")
+_TPWD_RE = re.compile(r"([￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧《(][0-9A-Za-z]{8,14}[￥¥$€£₴¢₰₳฿₪₫ƒ₲₭£₥₦₱〒₮₩₴₪៛₢ℳ₯₠₣₧》)])")
 
 _JD_HOSTS = ("jd.com", "3.cn", "jingxi.com", "jkcsjd.com", "yiyaojd.com")
-_TB_HOSTS = ("taobao.com", "tmall.com", "tmall.hk", "tb.cn", "alibabacloud.com", "95095.com")
+_TB_HOSTS = ("taobao.com", "tmall.com", "tmall.hk", "tb.cn", "95095.com")
 _PDD_HOSTS = ("yangkeduo.com", "pinduoduo.com")
 _VIP_HOSTS = ("vip.com", "vipshop.com")
+_HXM5_HOSTS = ("hxm5.com",)
+
+
+def normalize_scheme_url(url: str) -> str:
+    """将淘宝等接口常返回的 //s.click.taobao.com/... 补全为 https://..."""
+    val = (url or "").strip()
+    if val.startswith("//"):
+        return "https:" + val
+    return val
+
+
+def extract_ecommerce_targets_from_text(raw_text: str) -> List[str]:
+    """从任意 HTML 或纯文本中提取所有京东/淘宝/拼多多/唯品会链接与淘口令（去重保序）。"""
+    if not raw_text:
+        return []
+    text = html.unescape(str(raw_text))
+    found: List[str] = []
+
+    for u in _HREF_URL_RE.findall(text) + _URL_RE.findall(text):
+        cleaned = u.strip().rstrip(".,;\"'）】>")
+        if not cleaned:
+            continue
+        if detect_ecommerce_platform(cleaned) in {"jd", "taobao", "pdd", "vip"}:
+            if cleaned not in found:
+                found.append(cleaned)
+
+    for m in _TPWD_RE.finditer(text):
+        tpwd = m.group(1).strip()
+        if tpwd and tpwd not in found:
+            found.append(tpwd)
+
+    return found
 
 _SMZDM_GO_RE = re.compile(r"https?://(?:go|link)\.smzdm\.com/[A-Za-z0-9_/\-]+")
 _JS_REDIRECT_RE = [
@@ -69,6 +103,8 @@ def detect_ecommerce_platform(url_or_text: str) -> str:
             return "smzdm"
         if host.endswith(("xianbao.fun", "ixbk.net", "xianbaoku.net")):
             return "xianbao"
+        if any(host == h or host.endswith("." + h) for h in _HXM5_HOSTS):
+            return "hxm5"
 
     if _TPWD_RE.search(text):
         return "taobao"
@@ -254,25 +290,58 @@ class RebateConverter:
                     str(data.get(k) or "")
                     for k in ("content", "html", "body", "yuanwen", "title", "urls")
                 )
-                text_blob = html.unescape(text_blob)
-
-                found_targets: List[str] = []
-                for u in _URL_RE.findall(text_blob):
-                    u_clean = u.rstrip(".,;\"'）】>")
-                    if detect_ecommerce_platform(u_clean) in {"jd", "taobao", "pdd", "vip"}:
-                        if u_clean not in found_targets:
-                            found_targets.append(u_clean)
-
-                for tpwd_match in _TPWD_RE.finditer(text_blob):
-                    tpwd = tpwd_match.group(1)
-                    if tpwd not in found_targets:
-                        found_targets.append(tpwd)
-
+                found_targets = extract_ecommerce_targets_from_text(text_blob)
                 primary = found_targets[0] if found_targets else ""
                 return primary, found_targets
         except Exception as exc:
             logger.debug("读取线报酷正文链接异常 (%s): %s", aid, exc)
             return "", []
+
+    async def extract_all_product_targets(
+        self,
+        product: Dict[str, Any],
+        xianbao_base_url: str = "https://new.xianbao.fun",
+    ) -> List[str]:
+        """提取一条线报/商品里的全部真实电商链接和淘口令（支持 hxm5 线报屋、线报酷、RSS、值得买）。"""
+        targets: List[str] = []
+
+        def _append(val: str) -> None:
+            v = (val or "").strip()
+            if v and v not in targets:
+                targets.append(v)
+
+        # 1. 优先读取爬虫保存的 extracted_links（含 HTML <a href> 链接）
+        for raw_u in product.get("extracted_links") or []:
+            if detect_ecommerce_platform(str(raw_u)) in {"jd", "taobao", "pdd", "vip"}:
+                _append(str(raw_u))
+
+        # 2. 扫描正文、摘要、标题与直达字段（覆盖 hxm5 线报屋、线报酷搜索摘要、RSS 描述）
+        blob_parts = [
+            str(product.get("raw_content") or ""),
+            str(product.get("article_summary") or ""),
+            str(product.get("article_title") or ""),
+        ]
+        direct_field = self._extract_direct_link_from_product_dict(product)
+        if detect_ecommerce_platform(direct_field) in {"jd", "taobao", "pdd", "vip"}:
+            _append(direct_field)
+        for t in extract_ecommerce_targets_from_text(" ".join(blob_parts)):
+            _append(t)
+
+        # 3. 若是线报酷且正文尚未含链接，调用开放详情接口 /api/v1/article 捞取正文链接
+        source = str(product.get("source") or "smzdm").lower()
+        if not targets and (source == "xianbao" or detect_ecommerce_platform(direct_field) == "xianbao"):
+            _primary, all_xb = await self._extract_from_xianbao_article(
+                product.get("article_id") or direct_field,
+                xianbao_base_url=xianbao_base_url,
+            )
+            for t in all_xb:
+                _append(t)
+
+        # 4. 兜底返回 direct_field（例如仅 smzdm 页面需要继续解链时）
+        if not targets and direct_field:
+            _append(direct_field)
+
+        return targets
 
     async def unwrap_product_target(
         self,
@@ -280,39 +349,24 @@ class RebateConverter:
         xianbao_base_url: str = "https://new.xianbao.fun",
     ) -> Tuple[str, str]:
         """
-        输入抓取到的商品字典，返回 (电商原始链接或淘口令, 识别出的电商平台 jd/taobao/pdd/vip/unknown)。
+        输入抓取到的商品字典，返回 (首个电商原始链接或淘口令, 识别出的电商平台 jd/taobao/pdd/vip/unknown)。
         """
-        source = product.get("source", "smzdm")
-        initial_link = self._extract_direct_link_from_product_dict(product)
+        targets = await self.extract_all_product_targets(product, xianbao_base_url=xianbao_base_url)
+        if not targets:
+            return "", "unknown"
 
-        # 线报酷文章：优先调开放详情接口抽正文内的电商链接/淘口令
-        if source == "xianbao" or detect_ecommerce_platform(initial_link) == "xianbao":
-            primary, _all = await self._extract_from_xianbao_article(
-                product.get("article_id") or initial_link,
-                xianbao_base_url=xianbao_base_url,
-            )
-            if primary:
-                initial_link = primary
-
-        # 标题或描述里本身带淘口令
-        if detect_ecommerce_platform(initial_link) not in {"jd", "taobao", "pdd", "vip"}:
-            tpwd_in_title = _TPWD_RE.search(str(product.get("article_title") or ""))
-            if tpwd_in_title:
-                return tpwd_in_title.group(1), "taobao"
-
-        # 对中转短链执行剥壳追踪
+        initial_link = targets[0]
         plat = detect_ecommerce_platform(initial_link)
         if plat in {"smzdm", "jd", "taobao"} and initial_link.startswith(("http://", "https://")):
-            # 如果是 smzdm 页面或 u.jd.com / 3.cn 等短链，解出底层商品详情页方便干净转链
             host = (urllib.parse.urlparse(initial_link).hostname or "").lower()
             needs_unwrap = (
                 plat == "smzdm"
-                or host in {"u.jd.com", "3.cn"}
+                or host in {"u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn"}
                 or (plat == "jd" and not _JD_SKU_RE.search(initial_link))
             )
             if needs_unwrap:
                 unwrapped = await self._follow_and_unwrap_redirect(initial_link)
-                if unwrapped:
+                if unwrapped and detect_ecommerce_platform(unwrapped) in {"jd", "taobao", "pdd", "vip"}:
                     initial_link = unwrapped
                     plat = detect_ecommerce_platform(initial_link)
 
@@ -359,7 +413,7 @@ class RebateConverter:
         sys_params: Dict[str, str] = {
             "method": "jd.union.open.promotion.common.get",
             "app_key": app_key,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S"),
             "format": "json",
             "v": "1.0",
             "sign_method": "md5",
@@ -434,7 +488,7 @@ class RebateConverter:
             "format": "json",
             "v": "2.0",
             "sign_method": "md5",
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S"),
         }
         for key, value in biz.items():
             if value is None or value == "":
@@ -468,32 +522,71 @@ class RebateConverter:
         platform: str,
         cfg: Dict[str, str],
     ) -> Optional[Dict[str, Any]]:
-        """淘宝联盟官方万能转链：零抽成、免费，需要 AppKey/AppSecret + 推广位。"""
+        """淘宝联盟官方万能转链 (taobao.tbk.dg.general.link.convert)：零抽成、使用官方 material_dto/item_dto 数组规范。"""
         if platform != "taobao":
             return None
         site_id, adzone_id = self._tbk_ids_from_pid(cfg)
         if not adzone_id:
             return None
 
-        item_id = extract_taobao_item_id(target)
-        biz: Dict[str, Any] = {"adzone_id": adzone_id, "platform": 2}
-        if site_id:
-            biz["site_id"] = site_id
-        if item_id:
-            biz["item_id"] = item_id
+        relation_id = (cfg.get("tb_relation_id") or "").strip()
+        biz: Dict[str, Any] = {
+            "adzone_id": adzone_id,
+            "biz_scene_id": "2" if relation_id else "1",
+        }
+        if relation_id:
+            biz["relation_id"] = relation_id
+
+        # 优先使用 material_dto 数组（万能兼容链接、短链、淘口令）；纯数字 ID 时使用 item_dto 数组
+        if re.fullmatch(r"\d{8,16}", target.strip()):
+            biz["item_dto"] = json.dumps([{"item_id": target.strip()}], separators=(",", ":"), ensure_ascii=False)
         else:
-            biz["item_url"] = target
+            biz["material_dto"] = json.dumps([{"material_url": target.strip()}], separators=(",", ":"), ensure_ascii=False)
 
         payload = await self._tbk_call("taobao.tbk.dg.general.link.convert", biz, cfg)
-        if not payload:
+        if not payload or payload.get("error_response"):
+            # 若 material_dto 报错且能提取出商品 ID，回退尝试 item_dto
+            item_id = extract_taobao_item_id(target)
+            if item_id and "item_dto" not in biz:
+                fallback_biz = {
+                    "adzone_id": adzone_id,
+                    "biz_scene_id": "1",
+                    "item_dto": json.dumps([{"item_id": item_id}], separators=(",", ":"), ensure_ascii=False),
+                }
+                payload = await self._tbk_call("taobao.tbk.dg.general.link.convert", fallback_biz, cfg)
+        if not payload or payload.get("error_response"):
             return None
 
-        click_url = _deep_find_first(payload, ("click_url", "coupon_share_url", "short_url", "shortUrl"))
-        if not click_url or not str(click_url).startswith("http"):
+        raw_url = _deep_find_first(
+            payload,
+            (
+                "coupon_short_url",
+                "cps_short_url",
+                "coupon_long_url",
+                "cps_long_url",
+                "short_url",
+                "shortUrl",
+                "click_url",
+                "coupon_share_url",
+            ),
+        )
+        click_url = normalize_scheme_url(raw_url)
+        tpwd = _deep_find_first(
+            payload,
+            (
+                "coupon_short_tpwd",
+                "cps_short_tpwd",
+                "coupon_full_tpwd",
+                "cps_full_tpwd",
+                "model",
+                "tpwd",
+            ),
+        )
+        if (not click_url or not click_url.startswith("http")) and not tpwd:
             return None
         return {
-            "rebate_url": click_url,
-            "tpwd": _deep_find_first(payload, ("model", "tpwd")) or "",
+            "rebate_url": click_url if click_url.startswith("http") else target,
+            "tpwd": tpwd or "",
             "commission_rate": _deep_find_first(payload, ("commission_rate", "income_rate")) or "",
             "commission_amount": _deep_find_first(payload, ("commission_amount", "income_info")) or "",
             "provider": "淘宝联盟官方",
@@ -569,13 +662,15 @@ class RebateConverter:
             try:
                 async with session.get(api_url, params=params) as resp:
                     data = await resp.json(content_type=None)
-                    short_url = _deep_find_first(
-                        data, ("shorturl", "coupon_click_url", "item_url", "short_url", "url")
+                    short_url = normalize_scheme_url(
+                        _deep_find_first(
+                            data, ("shorturl", "coupon_click_url", "item_url", "short_url", "url")
+                        )
                     )
                     tpwd = _deep_find_first(data, ("tkl", "tpwd", "model"))
                     if short_url or tpwd:
                         return {
-                            "rebate_url": short_url or target,
+                            "rebate_url": short_url if short_url.startswith("http") else target,
                             "tpwd": tpwd,
                             "commission_rate": _deep_find_first(data, ("max_commission_rate", "tkrate", "commission_rate")),
                             "commission_amount": _deep_find_first(data, ("tkmoney", "commission")),
@@ -617,11 +712,13 @@ class RebateConverter:
                     res = await resp.json(content_type=None)
                     if isinstance(res, dict) and res.get("code") == 200:
                         d = res.get("data") or {}
-                        rebate_url = d.get("short_url") or d.get("coupon_click_url") or d.get("item_url") or ""
+                        rebate_url = normalize_scheme_url(
+                            d.get("short_url") or d.get("coupon_click_url") or d.get("item_url") or ""
+                        )
                         tpwd = d.get("tpwd") or d.get("long_tpwd") or ""
                         if rebate_url or tpwd:
                             return {
-                                "rebate_url": rebate_url or target,
+                                "rebate_url": rebate_url if rebate_url.startswith("http") else target,
                                 "tpwd": tpwd,
                                 "commission_rate": str(d.get("max_commission_rate") or ""),
                                 "commission_amount": str(d.get("commission") or ""),
@@ -726,14 +823,16 @@ class RebateConverter:
         try:
             async with session.post(api_url, json=payload, headers=headers) as resp:
                 data = await resp.json(content_type=None)
-                rebate_url = _deep_find_first(
-                    data,
-                    ("rebate_url", "short_url", "shortURL", "click_url", "clickURL", "coupon_click_url", "url"),
+                rebate_url = normalize_scheme_url(
+                    _deep_find_first(
+                        data,
+                        ("rebate_url", "short_url", "shortURL", "click_url", "clickURL", "coupon_click_url", "url"),
+                    )
                 )
                 tpwd = _deep_find_first(data, ("tpwd", "tkl", "tao_pwd"))
                 if rebate_url or tpwd:
                     return {
-                        "rebate_url": rebate_url or target,
+                        "rebate_url": rebate_url if rebate_url.startswith("http") else target,
                         "tpwd": tpwd,
                         "commission_rate": _deep_find_first(data, ("commission_rate", "commissionShare", "rate")),
                         "commission_amount": _deep_find_first(data, ("commission", "commission_amount", "rebate")),
@@ -757,20 +856,29 @@ class RebateConverter:
         if not text:
             return {"converted": False, "original_url": "", "final_url": "", "message": "输入内容为空"}
 
-        # 如果传入的是值得买或线报酷链接，先剥壳
-        plat = detect_ecommerce_platform(text)
-        unwrapped = text
+        # 如果传入的是整段线报文案，先从中提取第一个真实电商链接或淘口令
+        extracted_inline = extract_ecommerce_targets_from_text(text)
+        unwrapped = extracted_inline[0] if extracted_inline else text
+        plat = detect_ecommerce_platform(unwrapped)
+
+        # 如果传入的是值得买、线报酷或线报屋链接，先剥壳
         if plat == "xianbao":
-            primary, _ = await self._extract_from_xianbao_article(text, xianbao_base_url=xianbao_base_url)
+            primary, _ = await self._extract_from_xianbao_article(unwrapped, xianbao_base_url=xianbao_base_url)
             if primary:
                 unwrapped = primary
                 plat = detect_ecommerce_platform(unwrapped)
 
-        if plat in {"smzdm", "jd", "taobao"} and unwrapped.startswith(("http://", "https://")):
+        if plat in {"smzdm", "hxm5", "xianbao", "jd", "taobao"} and unwrapped.startswith(("http://", "https://")):
             host = (urllib.parse.urlparse(unwrapped).hostname or "").lower()
-            if plat == "smzdm" or host in {"u.jd.com", "3.cn"} or (plat == "jd" and not _JD_SKU_RE.search(unwrapped)):
-                unwrapped = await self._follow_and_unwrap_redirect(unwrapped)
-                plat = detect_ecommerce_platform(unwrapped)
+            if (
+                plat in {"smzdm", "hxm5", "xianbao"}
+                or host in {"u.jd.com", "3.cn"}
+                or (plat == "jd" and not _JD_SKU_RE.search(unwrapped))
+            ):
+                followed = await self._follow_and_unwrap_redirect(unwrapped)
+                if followed and detect_ecommerce_platform(followed) in {"jd", "taobao", "pdd", "vip"}:
+                    unwrapped = followed
+                    plat = detect_ecommerce_platform(unwrapped)
 
         if plat == "jd":
             unwrapped = extract_clean_jd_item_url(unwrapped)
@@ -808,13 +916,14 @@ class RebateConverter:
             )
 
         if result:
+            final_rebate_url = normalize_scheme_url(str(result.get("rebate_url") or ""))
             return {
                 "converted": True,
                 "platform": plat,
                 "provider": result.get("provider", ""),
                 "original_url": text,
                 "unwrapped_url": unwrapped,
-                "final_url": result.get("rebate_url") or unwrapped,
+                "final_url": final_rebate_url if final_rebate_url.startswith("http") else unwrapped,
                 "tpwd": result.get("tpwd", ""),
                 "commission_rate": result.get("commission_rate", ""),
                 "commission_amount": result.get("commission_amount", ""),
@@ -835,26 +944,116 @@ class RebateConverter:
         self,
         product: Dict[str, Any],
         cfg: Dict[str, str],
+        force_convert: bool = False,
     ) -> Dict[str, Any]:
-        """在推送新品前，将商品链接自动替换为用户的专属返利链接，并记录原爆料地址。"""
-        if not _as_bool(cfg.get("rebate_enabled"), False):
+        """
+        在推送新品前处理链接：
+        1. 什么值得买 (smzdm)：默认遵守 rebate_skip_smzdm=true 不转链，直接保留值得买原链接方便看凑单攻略。
+        2. 线报源 (hxm5 线报屋 / xianbao 线报酷 / rss)：
+           - 自动剥壳提取正文里的全部真实电商链接（支持多链接如券链+商品链）
+           - 开启 rebate_enabled 时自动转为你的专属返利链接 + 淘口令
+           - 即使无佣金或未配返利密钥，也把剥出的真实直达链接放到推送主按钮（原线报页放次按钮），无需再进线报网二次点击！
+        """
+        source = str(product.get("source") or "smzdm").lower()
+        skip_smzdm = _as_bool(cfg.get("rebate_skip_smzdm"), True)
+        rebate_on = force_convert or _as_bool(cfg.get("rebate_enabled"), False)
+
+        # 值得买源：若开启“跳过值得买”且非手动强制转链，直接保持原样
+        if source == "smzdm" and skip_smzdm and not force_convert:
+            return product
+
+        # 若既不是线报源又没开返利，无需处理
+        is_xianbao_source = source in {"hxm5", "xianbao", "rss"}
+        if not is_xianbao_source and not rebate_on:
             return product
 
         original_source_url = str(product.get("article_url") or "")
         xianbao_base = cfg.get("xianbao_base_url") or "https://new.xianbao.fun"
-        target, plat = await self.unwrap_product_target(product, xianbao_base_url=xianbao_base)
-        if not target:
+        raw_targets = await self.extract_all_product_targets(product, xianbao_base_url=xianbao_base)
+        if not raw_targets:
             return product
 
-        conv = await self.convert_target(target, cfg, xianbao_base_url=xianbao_base)
+        direct_links: List[Dict[str, Any]] = []
+        best_converted: Optional[Dict[str, Any]] = None
+        first_direct_http: Optional[Dict[str, Any]] = None
+
+        # 最多处理前 4 个电商目标（覆盖 领券链 + 凑单链 + 主商品链）
+        for raw_t in raw_targets[:4]:
+            plat = detect_ecommerce_platform(raw_t)
+            if plat not in {"jd", "taobao", "pdd", "vip", "smzdm", "hxm5", "xianbao"}:
+                continue
+
+            if rebate_on:
+                conv = await self.convert_target(raw_t, cfg, xianbao_base_url=xianbao_base)
+            else:
+                # 仅剥壳直达，不调用返利 API
+                unwrapped = raw_t
+                if plat == "xianbao":
+                    primary_xb, _ = await self._extract_from_xianbao_article(raw_t, xianbao_base_url=xianbao_base)
+                    if primary_xb:
+                        unwrapped = primary_xb
+                        plat = detect_ecommerce_platform(unwrapped)
+                if unwrapped.startswith(("http://", "https://")):
+                    host = (urllib.parse.urlparse(unwrapped).hostname or "").lower()
+                    if (
+                        plat in {"smzdm", "hxm5", "xianbao"}
+                        or host in {"u.jd.com", "3.cn", "m.tb.cn", "e.tb.cn"}
+                        or (plat == "jd" and not _JD_SKU_RE.search(unwrapped))
+                    ):
+                        followed = await self._follow_and_unwrap_redirect(unwrapped)
+                        if followed and detect_ecommerce_platform(followed) in {"jd", "taobao", "pdd", "vip"}:
+                            unwrapped = followed
+                            plat = detect_ecommerce_platform(unwrapped)
+                if plat == "jd":
+                    unwrapped = extract_clean_jd_item_url(unwrapped)
+                conv = {
+                    "converted": False,
+                    "platform": plat,
+                    "provider": "",
+                    "final_url": unwrapped,
+                    "tpwd": unwrapped if _TPWD_RE.fullmatch(unwrapped) else "",
+                    "commission_rate": "",
+                    "commission_amount": "",
+                }
+
+            # 如果剥壳后仍然是原线报壳域名（未能剥出真实电商链且未转链），则不当作直达链覆盖原链接
+            final_url = normalize_scheme_url(str(conv.get("final_url") or ""))
+            final_plat = detect_ecommerce_platform(final_url) if final_url else str(conv.get("platform") or plat)
+            if not conv.get("converted") and final_plat in {"hxm5", "xianbao", "unknown"} and not conv.get("tpwd"):
+                continue
+            tpwd = str(conv.get("tpwd") or "")
+            entry = {
+                "url": final_url if final_url.startswith(("http://", "https://")) else "",
+                "tpwd": tpwd,
+                "converted": bool(conv.get("converted")),
+                "provider": str(conv.get("provider") or ""),
+                "platform": str(conv.get("platform") or plat),
+                "commission_rate": str(conv.get("commission_rate") or ""),
+                "commission_amount": str(conv.get("commission_amount") or ""),
+            }
+            if entry["url"] or entry["tpwd"]:
+                direct_links.append(entry)
+                if entry["converted"] and best_converted is None:
+                    best_converted = entry
+                if entry["url"] and first_direct_http is None:
+                    first_direct_http = entry
+
+        chosen = best_converted or first_direct_http
+        if not chosen and direct_links:
+            chosen = direct_links[0]
+        if not chosen:
+            return product
+
         product["source_article_url"] = original_source_url
-        if conv.get("final_url") and conv["final_url"].startswith(("http://", "https://")):
-            product["article_url"] = conv["final_url"]
-        product["rebate_converted"] = bool(conv.get("converted"))
-        product["rebate_provider"] = conv.get("provider", "")
-        product["rebate_tpwd"] = conv.get("tpwd", "")
-        product["rebate_rate"] = conv.get("commission_rate", "")
-        product["rebate_amount"] = conv.get("commission_amount", "")
+        product["direct_links"] = direct_links
+        if chosen.get("url"):
+            product["article_url"] = chosen["url"]
+            product["direct_unwrapped"] = True
+        product["rebate_converted"] = bool(chosen.get("converted"))
+        product["rebate_provider"] = chosen.get("provider", "")
+        product["rebate_tpwd"] = chosen.get("tpwd", "")
+        product["rebate_rate"] = chosen.get("commission_rate", "")
+        product["rebate_amount"] = chosen.get("commission_amount", "")
         return product
 
     # ==================== 第三阶段：返利配置格式校验 + 在线接口体检 ====================
@@ -1070,7 +1269,11 @@ class RebateConverter:
 
         # 8. 没有任何通道配置时的提示
         has_any_provider = bool(
-            ztk_key or ddx_key or all(jd_official_fields) or custom_url
+            ztk_key
+            or ddx_key
+            or all(jd_official_fields)
+            or (tbk_app_key and tbk_app_secret)
+            or custom_url
         )
         if not has_any_provider:
             checks.append({
@@ -1078,7 +1281,7 @@ class RebateConverter:
                 "name": "返利转链通道",
                 "category": "format",
                 "status": "error",
-                "message": "尚未填写任何转链平台密钥（折淘客 / 订单侠 / 京东联盟官方 / 自定义接口至少配一个才能转链）。",
+                "message": "尚未填写任何转链平台密钥（折淘客 / 订单侠 / 淘宝联盟官方 / 京东联盟官方 / 自定义接口至少配一个才能转链）。",
             })
         elif not _as_bool(cfg.get("rebate_enabled"), False):
             checks.append({
@@ -1110,7 +1313,7 @@ class RebateConverter:
         sys_params: Dict[str, str] = {
             "method": "jd.union.open.promotion.common.get",
             "app_key": app_key,
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "timestamp": datetime.now(_CST).strftime("%Y-%m-%d %H:%M:%S"),
             "format": "json",
             "v": "1.0",
             "sign_method": "md5",
@@ -1150,6 +1353,105 @@ class RebateConverter:
                 return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"京东接口返回失败：{msg}"}
         except Exception as exc:
             return {"id": "live_jd_official", "name": "京东联盟官方直连实测", "category": "live", "status": "error", "message": f"网络请求失败：{exc}"}
+
+    async def _probe_tbk_official(self, cfg: Dict[str, str], test_tb_target: str) -> Dict[str, Any]:
+        """在线实测淘宝联盟官方直连 (taobao.tbk.dg.general.link.convert)。"""
+        _site_id, adzone_id = self._tbk_ids_from_pid(cfg)
+        if not adzone_id:
+            return {
+                "id": "live_tbk_official",
+                "name": "淘宝联盟官方直连实测",
+                "category": "live",
+                "status": "error",
+                "message": "未能从淘宝 PID 中推导出推广位 adzone_id，请检查三段式 mm_xxx_xxx_xxx 格式。",
+            }
+
+        target = (test_tb_target or "").strip() or self.DEFAULT_TEST_TB_ITEM_ID
+        relation_id = (cfg.get("tb_relation_id") or "").strip()
+        biz: Dict[str, Any] = {
+            "adzone_id": adzone_id,
+            "biz_scene_id": "2" if relation_id else "1",
+        }
+        if relation_id:
+            biz["relation_id"] = relation_id
+        if re.fullmatch(r"\d{8,16}", target):
+            biz["item_dto"] = json.dumps([{"item_id": target}], separators=(",", ":"), ensure_ascii=False)
+        else:
+            biz["material_dto"] = json.dumps([{"material_url": target}], separators=(",", ":"), ensure_ascii=False)
+
+        payload = await self._tbk_call("taobao.tbk.dg.general.link.convert", biz, cfg)
+        if not payload:
+            return {
+                "id": "live_tbk_official",
+                "name": "淘宝联盟官方直连实测",
+                "category": "live",
+                "status": "error",
+                "message": "请求淘宝开放平台网关失败，请检查容器网络是否可访问 eco.taobao.com。",
+            }
+
+        if payload.get("error_response"):
+            err = payload["error_response"] or {}
+            code = err.get("sub_code") or err.get("code") or ""
+            msg = err.get("sub_msg") or err.get("msg") or str(err)[:160]
+            if any(k in str(msg) for k in ("下架", "未加入", "无佣金", "不存在", "无推广", "item not found")):
+                return {
+                    "id": "live_tbk_official",
+                    "name": "淘宝联盟官方直连实测",
+                    "category": "live",
+                    "status": "warning",
+                    "message": f"AppKey/AppSecret 鉴权已通过，但测试商品暂不可推广 ({code}: {msg})，请粘贴在售淘宝链接复测。",
+                }
+            return {
+                "id": "live_tbk_official",
+                "name": "淘宝联盟官方直连实测",
+                "category": "live",
+                "status": "error",
+                "message": f"淘宝官方接口报错 ({code}): {msg}",
+            }
+
+        raw_url = _deep_find_first(
+            payload,
+            (
+                "coupon_short_url",
+                "cps_short_url",
+                "coupon_long_url",
+                "cps_long_url",
+                "short_url",
+                "shortUrl",
+                "click_url",
+                "coupon_share_url",
+            ),
+        )
+        click_url = normalize_scheme_url(raw_url)
+        tpwd = _deep_find_first(
+            payload,
+            (
+                "coupon_short_tpwd",
+                "cps_short_tpwd",
+                "coupon_full_tpwd",
+                "cps_full_tpwd",
+                "model",
+                "tpwd",
+            ),
+        )
+        if click_url.startswith("http") or tpwd:
+            return {
+                "id": "live_tbk_official",
+                "name": "淘宝联盟官方直连实测",
+                "category": "live",
+                "status": "ok",
+                "message": f"淘宝联盟官方万能转链通过！{f'已生成淘口令 {tpwd}' if tpwd else '已生成官方返利链接'}",
+                "sample_url": click_url if click_url.startswith("http") else "",
+            }
+
+        detail_msg = _deep_find_first(payload, ("msg", "message", "sub_msg")) or str(payload)[:160]
+        return {
+            "id": "live_tbk_official",
+            "name": "淘宝联盟官方直连实测",
+            "category": "live",
+            "status": "warning",
+            "message": f"接口已连通但未返回转链结果（测试商品可能无推广计划）：{detail_msg}",
+        }
 
     async def _probe_zhetaoke_jd(self, cfg: Dict[str, str], test_jd_url: str) -> Dict[str, Any]:
         params: Dict[str, Any] = {
@@ -1398,6 +1700,14 @@ class RebateConverter:
             # 1. 京东联盟官方直连
             if all((str_cfg.get(k) or "").strip() for k in ("jd_union_app_key", "jd_union_app_secret", "jd_union_site_id")):
                 probe_tasks.append(self._probe_jd_official(str_cfg, jd_sample))
+            # 1b. 淘宝联盟官方直连
+            _tbk_site, _tbk_adzone = self._tbk_ids_from_pid(str_cfg)
+            if (
+                (str_cfg.get("tbk_app_key") or "").strip()
+                and (str_cfg.get("tbk_app_secret") or "").strip()
+                and _tbk_adzone
+            ):
+                probe_tasks.append(self._probe_tbk_official(str_cfg, tb_sample))
             # 2. 折淘客 · 京东
             if (str_cfg.get("zhetaoke_appkey") or "").strip() and re.fullmatch(r"\d{5,20}", (str_cfg.get("jd_union_id") or "").strip()):
                 probe_tasks.append(self._probe_zhetaoke_jd(str_cfg, jd_sample))

@@ -486,3 +486,220 @@ class CustomWebhookNotifier:
     async def close(self) -> None:
         if self._session and not self._session.closed:
             await self._session.close()
+
+
+def _build_feishu_card(
+    title: str,
+    markdown: str,
+    url: str = "",
+    btn_text: str = "查看详情/领券",
+    secondary_url: str = "",
+    secondary_btn_text: str = "查看原线报",
+    template: str = "green",
+) -> Dict[str, Any]:
+    """统一构造飞书 interactive 卡片（Webhook 版与应用直发版共用同一结构）。"""
+    elements: List[Dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": markdown or ""}}
+    ]
+    actions: List[Dict[str, Any]] = []
+    if url:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": btn_text},
+                "url": url,
+                "type": "primary",
+            }
+        )
+    if secondary_url and secondary_url != url:
+        actions.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": secondary_btn_text},
+                "url": secondary_url,
+                "type": "default",
+            }
+        )
+    if actions:
+        elements.append({"tag": "action", "actions": actions})
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": (title or "发现新好价")[:120]},
+        },
+        "elements": elements,
+    }
+
+
+class FeishuNotifier:
+    """飞书群自定义机器人（卡片 markdown：支持加粗、链接、按钮与签名校验）"""
+
+    def __init__(self) -> None:
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        return self._session
+
+    @staticmethod
+    def gen_sign(secret: str, timestamp: Optional[str] = None) -> Tuple[str, str]:
+        """飞书自定义机器人签名：以 'timestamp\\nsecret' 为 HMAC-SHA256 密钥，对空串签名再 Base64。"""
+        import base64
+
+        ts = str(timestamp if timestamp is not None else int(time.time()))
+        string_to_sign = f"{ts}\n{secret}"
+        hmac_code = hmac.new(string_to_sign.encode("utf-8"), b"", digestmod=hashlib.sha256).digest()
+        return ts, base64.b64encode(hmac_code).decode("utf-8")
+
+    async def send_card(
+        self,
+        webhook: str,
+        title: str,
+        markdown: str,
+        url: str = "",
+        secret: str = "",
+        btn_text: str = "查看详情/领券",
+        secondary_url: str = "",
+        secondary_btn_text: str = "查看原线报",
+        template: str = "green",
+    ) -> Tuple[bool, str]:
+        webhook = (webhook or "").strip()
+        if not webhook:
+            return False, "未配置飞书机器人 Webhook"
+
+        card = _build_feishu_card(
+            title=title,
+            markdown=markdown,
+            url=url,
+            btn_text=btn_text,
+            secondary_url=secondary_url,
+            secondary_btn_text=secondary_btn_text,
+            template=template,
+        )
+        payload: Dict[str, Any] = {
+            "msg_type": "interactive",
+            "card": card,
+        }
+        if secret and secret.strip():
+            ts, sign = self.gen_sign(secret.strip())
+            payload["timestamp"] = ts
+            payload["sign"] = sign
+
+        session = await self._get_session()
+        try:
+            async with session.post(webhook, json=payload) as resp:
+                text = await resp.text(errors="ignore")
+        except Exception as exc:
+            return False, f"飞书推送异常: {exc}"
+        try:
+            res = json.loads(text)
+        except json.JSONDecodeError:
+            return False, f"飞书返回非 JSON (HTTP {resp.status}): {text[:160]}"
+        code = res.get("code", res.get("StatusCode"))
+        if code == 0:
+            return True, "飞书群机器人卡片发送成功"
+        return False, f"飞书返回错误 (code={code}): {res.get('msg') or res.get('StatusMessage') or text[:160]}"
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()
+
+
+class FeishuAppNotifier:
+    """飞书自建应用直发版（tenant_access_token + im/v1/messages，content 严格传 JSON 字符串）"""
+
+    TOKEN_URL = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+    SEND_URL = "https://open.feishu.cn/open-apis/im/v1/messages"
+
+    def __init__(self) -> None:
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._token_cache: Dict[str, Tuple[str, float]] = {}
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+        return self._session
+
+    async def get_tenant_token(self, app_id: str, app_secret: str) -> Tuple[Optional[str], str]:
+        app_id = (app_id or "").strip()
+        app_secret = (app_secret or "").strip()
+        if not app_id or not app_secret:
+            return None, "缺少飞书 AppID / AppSecret"
+        key = f"{app_id}:{hashlib.sha1(app_secret.encode('utf-8')).hexdigest()[:8]}"
+        now = time.time()
+        cached = self._token_cache.get(key)
+        if cached and cached[1] > now + 180:
+            return cached[0], ""
+        session = await self._get_session()
+        try:
+            async with session.post(self.TOKEN_URL, json={"app_id": app_id, "app_secret": app_secret}) as resp:
+                data = await resp.json(content_type=None)
+        except Exception as exc:
+            return None, f"请求飞书 tenant_access_token 异常: {exc}"
+        if isinstance(data, dict) and data.get("code") == 0 and data.get("tenant_access_token"):
+            expires_in = int(data.get("expire") or 7200)
+            self._token_cache[key] = (data["tenant_access_token"], now + expires_in)
+            return data["tenant_access_token"], ""
+        code = data.get("code") if isinstance(data, dict) else ""
+        msg = data.get("msg") if isinstance(data, dict) else data
+        return None, f"获取飞书 tenant_access_token 失败 (code={code}): {msg}"
+
+    async def send_card(
+        self,
+        app_id: str,
+        app_secret: str,
+        chat_id: str,
+        title: str,
+        markdown: str,
+        url: str = "",
+        btn_text: str = "查看详情/领券",
+        secondary_url: str = "",
+        secondary_btn_text: str = "查看原线报",
+        template: str = "green",
+    ) -> Tuple[bool, str]:
+        chat_id = (chat_id or "").strip()
+        if not chat_id:
+            return False, "未配置飞书接收群 chat_id"
+        token, err = await self.get_tenant_token(app_id, app_secret)
+        if not token:
+            return False, err
+
+        card = _build_feishu_card(
+            title=title,
+            markdown=markdown,
+            url=url,
+            btn_text=btn_text,
+            secondary_url=secondary_url,
+            secondary_btn_text=secondary_btn_text,
+            template=template,
+        )
+        # 飞书 im/v1/messages 的 content 字段必须是 JSON 字符串
+        payload = {
+            "receive_id": chat_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        }
+        session = await self._get_session()
+        try:
+            async with session.post(
+                self.SEND_URL,
+                params={"receive_id_type": "chat_id"},
+                json=payload,
+                headers={"Authorization": f"Bearer {token}"},
+            ) as resp:
+                text = await resp.text(errors="ignore")
+        except Exception as exc:
+            return False, f"飞书应用消息发送异常: {exc}"
+        try:
+            res = json.loads(text)
+        except json.JSONDecodeError:
+            return False, f"飞书返回非 JSON (HTTP {resp.status}): {text[:160]}"
+        if res.get("code") == 0:
+            return True, "飞书应用卡片发送成功"
+        return False, f"飞书应用返回错误 (code={res.get('code')}): {res.get('msg') or text[:160]}"
+
+    async def close(self) -> None:
+        if self._session and not self._session.closed:
+            await self._session.close()

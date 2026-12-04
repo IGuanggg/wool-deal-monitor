@@ -27,6 +27,8 @@ from .network_utils import detect_public_ipv4
 from .notifiers_ext import (
     BarkNotifier,
     CustomWebhookNotifier,
+    FeishuAppNotifier,
+    FeishuNotifier,
     PushPlusNotifier,
     WeChatCloudAPINotifier,
 )
@@ -116,6 +118,9 @@ class SchemeCreate(BaseModel):
     bark_url: str = ""
     mp_enabled: bool = True
     mini_enabled: bool = True
+    feishu_enabled: bool = True
+    feishu_webhook: str = ""
+    feishu_chat_id: str = ""
 
 
 class SchemeUpdate(BaseModel):
@@ -135,6 +140,9 @@ class SchemeUpdate(BaseModel):
     bark_url: Optional[str] = None
     mp_enabled: Optional[bool] = None
     mini_enabled: Optional[bool] = None
+    feishu_enabled: Optional[bool] = None
+    feishu_webhook: Optional[str] = None
+    feishu_chat_id: Optional[str] = None
     is_active: Optional[bool] = None
 
 
@@ -201,6 +209,18 @@ class TestWeChatMPRequest(BaseModel):
     data_template: str = ""
     mini_appid: str = ""
     mini_page: str = ""
+
+
+class TestFeishuRequest(BaseModel):
+    webhook: str = ""
+    webhook_url: str = ""
+    secret: str = ""
+    title: str = "🍼 飞书推送测试"
+    markdown: str = ""
+    url: str = "https://www.smzdm.com"
+    app_id: str = ""
+    app_secret: str = ""
+    chat_id: str = ""
 
 
 class TestWxMiniRequest(BaseModel):
@@ -633,6 +653,7 @@ async def get_scheme(scheme_id: int):
     scheme["keywords"] = db.get_keywords(scheme_id)
     scheme["recent_products"] = db.get_recent_products(scheme_id, 60)
     scheme["notification_stats"] = db.get_notification_stats(scheme_id)
+    scheme["notification_logs"] = db.get_recent_notification_logs(scheme_id, 30)
     return {"success": True, "data": scheme}
 
 
@@ -662,6 +683,9 @@ async def create_scheme(scheme: SchemeCreate):
             bark_url=scheme.bark_url.strip(),
             mp_enabled=scheme.mp_enabled,
             mini_enabled=scheme.mini_enabled,
+            feishu_enabled=scheme.feishu_enabled,
+            feishu_webhook=scheme.feishu_webhook.strip(),
+            feishu_chat_id=scheme.feishu_chat_id.strip(),
         )
         db.add_keyword(scheme_id, initial_keyword)
         if monitor.running and monitor_task and not monitor_task.done():
@@ -868,6 +892,43 @@ async def test_wechat_mp(request: TestWeChatMPRequest):
         await wx_cloud.close()
 
 
+@app.post("/api/test-feishu")
+async def test_feishu(request: TestFeishuRequest):
+    md = (
+        request.markdown
+        or "**飞书推送链路自检**\n- 渲染：interactive 卡片 lark_md\n- 策略：线报自动剥壳直达 & 转返利，值得买保留原攻略链接\n- 状态：配置正常"
+    )
+    chat_id = request.chat_id.strip()
+    if chat_id:
+        feishu_app = FeishuAppNotifier()
+        try:
+            ok, msg = await feishu_app.send_card(
+                app_id=request.app_id.strip(),
+                app_secret=request.app_secret.strip(),
+                chat_id=chat_id,
+                title=request.title.strip() or "🍼 飞书应用推送测试",
+                markdown=md,
+                url=request.url.strip(),
+            )
+            return {"success": ok, "message": msg}
+        finally:
+            await feishu_app.close()
+
+    eff_webhook = (request.webhook or request.webhook_url).strip()
+    feishu_bot = FeishuNotifier()
+    try:
+        ok, msg = await feishu_bot.send_card(
+            webhook=eff_webhook,
+            secret=request.secret.strip(),
+            title=request.title.strip() or "🍼 飞书群机器人测试",
+            markdown=md,
+            url=request.url.strip(),
+        )
+        return {"success": ok, "message": msg}
+    finally:
+        await feishu_bot.close()
+
+
 @app.post("/api/test-wx-mini")
 async def test_wx_mini(request: TestWxMiniRequest):
     wx_cloud = WeChatCloudAPINotifier()
@@ -997,7 +1058,7 @@ async def convert_existing_product_rebate(product_id: int):
 
     converter = RebateConverter()
     try:
-        await converter.enrich_product_with_rebate(product_dict, cfg)
+        await converter.enrich_product_with_rebate(product_dict, cfg, force_convert=True)
         summary = monitor._build_rebate_summary(product_dict)
         db.update_product_rebate(
             product_id=product_id,

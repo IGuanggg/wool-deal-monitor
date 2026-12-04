@@ -15,6 +15,7 @@ import {
   useUpdateSettings,
   useTestBark,
   useTestWebhook,
+  useTestFeishu,
   useTestWxPusher,
   useTestPushPlus,
   useTestWechatMP,
@@ -26,6 +27,7 @@ import { toast } from "sonner";
 
 const TABS = [
   { id: "bark", label: "📱 Bark (iOS)", icon: Smartphone },
+  { id: "feishu", label: "🐦 飞书推送", icon: Send },
   { id: "dingtalk", label: "💬 钉钉机器人", icon: Bell },
   { id: "mp", label: "📢 公众号推送", icon: MessageSquare },
   { id: "mini", label: "🧩 小程序推送", icon: Puzzle },
@@ -42,6 +44,7 @@ export default function NotifyCenterModal({ initialTab = "bark", onClose }) {
 
   const testBarkMut = useTestBark();
   const testDingtalkMut = useTestWebhook();
+  const testFeishuMut = useTestFeishu();
   const testWxPusherMut = useTestWxPusher();
   const testPushPlusMut = useTestPushPlus();
   const testWechatMPMut = useTestWechatMP();
@@ -56,6 +59,13 @@ export default function NotifyCenterModal({ initialTab = "bark", onClose }) {
     bark_group: "好价羊毛监控",
     bark_level: "timeSensitive",
     bark_sound: "",
+    // Feishu
+    feishu_enabled: false,
+    feishu_webhook: "",
+    feishu_secret: "",
+    feishu_app_id: "",
+    feishu_app_secret: "",
+    feishu_chat_id: "",
     // DingTalk
     dingtalk_webhook: "",
     dingtalk_secret: "",
@@ -94,6 +104,13 @@ export default function NotifyCenterModal({ initialTab = "bark", onClose }) {
       bark_group: val("bark_group", "好价羊毛监控"),
       bark_level: val("bark_level", "timeSensitive"),
       bark_sound: val("bark_sound"),
+
+      feishu_enabled: asBool(val("feishu_enabled"), false),
+      feishu_webhook: val("feishu_webhook"),
+      feishu_secret: val("feishu_secret"),
+      feishu_app_id: val("feishu_app_id"),
+      feishu_app_secret: val("feishu_app_secret"),
+      feishu_chat_id: val("feishu_chat_id"),
 
       dingtalk_webhook: val("dingtalk_webhook"),
       dingtalk_secret: val("dingtalk_secret"),
@@ -236,6 +253,136 @@ export default function NotifyCenterModal({ initialTab = "bark", onClose }) {
                 >
                   <Send size={14} /> {testBarkMut.isPending ? "发送中..." : "测试 Bark 推送"}
                 </Button>
+              </div>
+            </div>
+          )}
+
+          {/* ==================== TAB 1B: FEISHU ==================== */}
+          {tab === "feishu" && (
+            <div className="flex max-h-[420px] flex-col gap-3.5 overflow-y-auto pr-1">
+              <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 p-3">
+                <div>
+                  <strong className="text-sm">启用飞书推送（支持应用直发 + 群机器人 Webhook）</strong>
+                  <p className="text-xs text-muted-foreground">
+                    发送 interactive 富文本卡片（带返利/直达主按钮与原线报次按钮）。两种模式同时配置时优先走应用直发；也可在单个方案里单独指定分群 chat_id 或专属 Webhook。
+                  </p>
+                </div>
+                <Switch
+                  checked={form.feishu_enabled}
+                  onCheckedChange={(v) => setForm({ ...form, feishu_enabled: v })}
+                />
+              </div>
+
+              {/* 飞书方式一：应用直发 */}
+              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/15 p-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <strong className="text-sm">模式一：飞书自建应用直发（优先，支持多方案分群）</strong>
+                    <p className="text-xs text-muted-foreground">
+                      在飞书开放平台创建自建应用，开启机器人能力与 `im:message:send_as_bot` 权限，并把应用拉入目标群。
+                    </p>
+                  </div>
+                  <Badge variant="secondary">推荐</Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="grid gap-1">
+                    <Label className="text-xs">应用 AppID</Label>
+                    <Input
+                      value={form.feishu_app_id}
+                      onChange={(e) => setForm({ ...form, feishu_app_id: e.target.value })}
+                      placeholder="cli_xxxxxxxxxxxxxxxx"
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">应用 AppSecret</Label>
+                    <Input
+                      type="password"
+                      value={form.feishu_app_secret}
+                      onChange={(e) => setForm({ ...form, feishu_app_secret: e.target.value })}
+                      placeholder="AppSecret"
+                    />
+                  </div>
+                  <div className="col-span-2 grid gap-1">
+                    <Label className="text-xs">默认接收群 Chat ID（各方案可单独覆写）</Label>
+                    <Input
+                      value={form.feishu_chat_id}
+                      onChange={(e) => setForm({ ...form, feishu_chat_id: e.target.value })}
+                      placeholder="oc_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={testFeishuMut.isPending}
+                    onClick={() => {
+                      if (!form.feishu_app_id.trim() || !form.feishu_app_secret.trim() || !form.feishu_chat_id.trim()) {
+                        return toast.warning("请先填写飞书 AppID、AppSecret 和接收群 Chat ID");
+                      }
+                      runTest(() =>
+                        testFeishuMut.mutateAsync({
+                          app_id: form.feishu_app_id,
+                          app_secret: form.feishu_app_secret,
+                          chat_id: form.feishu_chat_id,
+                        })
+                      );
+                    }}
+                  >
+                    <Send size={14} /> {testFeishuMut.isPending ? "发送中..." : "测试应用直发"}
+                  </Button>
+                </div>
+              </div>
+
+              {/* 飞书方式二：群自定义机器人 Webhook */}
+              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-muted/15 p-3">
+                <div>
+                  <strong className="text-sm">模式二：飞书群自定义机器人 Webhook</strong>
+                  <p className="text-xs text-muted-foreground">
+                    在飞书群「设置 → 群机器人 → 添加自定义机器人」获取 Webhook；如勾选签名校验，请同步填写签名密钥。
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <div className="grid gap-1">
+                    <Label className="text-xs">群机器人 Webhook URL</Label>
+                    <Input
+                      value={form.feishu_webhook}
+                      onChange={(e) => setForm({ ...form, feishu_webhook: e.target.value })}
+                      placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                    />
+                  </div>
+                  <div className="grid gap-1">
+                    <Label className="text-xs">签名密钥 Secret（未勾选签名校验可留空）</Label>
+                    <Input
+                      type="password"
+                      value={form.feishu_secret}
+                      onChange={(e) => setForm({ ...form, feishu_secret: e.target.value })}
+                      placeholder="飞书机器人安全设置里的签名校验密钥"
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={testFeishuMut.isPending}
+                    onClick={() => {
+                      if (!form.feishu_webhook.trim()) {
+                        return toast.warning("请先填写飞书群机器人 Webhook URL");
+                      }
+                      runTest(() =>
+                        testFeishuMut.mutateAsync({
+                          webhook: form.feishu_webhook,
+                          secret: form.feishu_secret,
+                        })
+                      );
+                    }}
+                  >
+                    <Send size={14} /> {testFeishuMut.isPending ? "发送中..." : "测试群机器人"}
+                  </Button>
+                </div>
               </div>
             </div>
           )}

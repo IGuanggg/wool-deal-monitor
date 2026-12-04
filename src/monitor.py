@@ -28,6 +28,8 @@ from .network_utils import is_public_host as host_is_public, is_public_url as ur
 from .notifiers_ext import (
     BarkNotifier,
     CustomWebhookNotifier,
+    FeishuAppNotifier,
+    FeishuNotifier,
     PushPlusNotifier,
     WeChatCloudAPINotifier,
 )
@@ -58,6 +60,8 @@ class SMZDMMonitor:
         self.bark_notifier = BarkNotifier()
         self.pushplus_notifier = PushPlusNotifier()
         self.wx_cloud_notifier = WeChatCloudAPINotifier()
+        self.feishu_notifier = FeishuNotifier()
+        self.feishu_app_notifier = FeishuAppNotifier()
         self.custom_webhook_notifier = CustomWebhookNotifier()
         self.wechat_notifier = WeChatNotifier(
             bridge_url=os.getenv("WECHAT_BRIDGE_URL", "http://127.0.0.1:18012"),
@@ -434,27 +438,36 @@ class SMZDMMonitor:
         return " · ".join(parts)
 
     async def _apply_rebate_to_products(self, products: List[Dict[str, Any]]) -> None:
+        """
+        对新品执行链接剥壳与返利转链：
+        - 什么值得买 (smzdm)：默认遵守 rebate_skip_smzdm=true 不转链，保留原攻略链接
+        - 线报源 (hxm5 / xianbao / rss)：自动剥壳提取真实电商直达链接，开启 rebate_enabled 时自动转为个人返利链接
+        """
         if not products:
             return
         cfg = self._get_rebate_settings()
-        if not _as_bool(cfg.get("rebate_enabled"), False):
-            return
         for product in products:
             try:
+                before_url = str(product.get("article_url") or "")
                 await self.rebate_converter.enrich_product_with_rebate(product, cfg)
                 summary = self._build_rebate_summary(product)
                 product["rebate_info"] = summary
+                after_url = str(product.get("article_url") or "")
                 db_id = product.get("db_id")
-                if db_id and product.get("article_url"):
+                if db_id and (
+                    product.get("rebate_converted")
+                    or product.get("direct_unwrapped")
+                    or (after_url and after_url != before_url)
+                ):
                     self.db.update_product_rebate(
                         product_id=int(db_id),
-                        final_url=str(product["article_url"]),
+                        final_url=after_url or before_url,
                         rebate_converted=bool(product.get("rebate_converted")),
                         rebate_info=summary,
                         updated_raw_data=product,
                     )
             except Exception as exc:
-                logger.warning("单条商品自动返利转链异常: %s", exc)
+                logger.warning("单条商品自动剥壳/返利转链异常: %s", exc)
 
     async def scan_scheme_once(self, scheme_id: int, force_notify_initial: bool = False) -> Dict[str, Any]:
         """手动立即触发一次指定方案扫描（供 Web 后台「立即巡检」调用）。"""
@@ -582,6 +595,13 @@ class SMZDMMonitor:
         wechat_mp_mini_appid = self.db.get_config("wechat_mp_mini_appid") or ""
         wechat_mp_mini_page = self.db.get_config("wechat_mp_mini_page") or ""
 
+        feishu_enabled = _as_bool(self.db.get_config("feishu_enabled"), False)
+        feishu_webhook = self.db.get_config("feishu_webhook") or ""
+        feishu_secret = self.db.get_config("feishu_secret") or ""
+        feishu_app_id = self.db.get_config("feishu_app_id") or ""
+        feishu_app_secret = self.db.get_config("feishu_app_secret") or ""
+        feishu_chat_id = self.db.get_config("feishu_chat_id") or ""
+
         wx_mini_enabled = _as_bool(self.db.get_config("wx_mini_enabled"), False)
         wx_mini_appid = self.db.get_config("wx_mini_appid") or ""
         wx_mini_secret = self.db.get_config("wx_mini_secret") or ""
@@ -618,6 +638,25 @@ class SMZDMMonitor:
             and wechat_mp_openids
         )
 
+        scheme_feishu_on = _as_bool(scheme.get("feishu_enabled"), True)
+        scheme_feishu_webhook = (scheme.get("feishu_webhook") or "").strip()
+        scheme_feishu_chat_id = (scheme.get("feishu_chat_id") or "").strip()
+        eff_feishu_webhook = scheme_feishu_webhook or feishu_webhook.strip()
+        eff_feishu_chat_id = scheme_feishu_chat_id or feishu_chat_id.strip()
+        has_scheme_feishu_override = bool(scheme_feishu_webhook or scheme_feishu_chat_id)
+        has_feishu_app_triplet = bool(feishu_app_id.strip() and feishu_app_secret.strip() and eff_feishu_chat_id)
+        if scheme_feishu_chat_id:
+            use_feishu_app = has_feishu_app_triplet
+        elif scheme_feishu_webhook:
+            use_feishu_app = False
+        else:
+            use_feishu_app = has_feishu_app_triplet
+        use_feishu = bool(
+            scheme_feishu_on
+            and (feishu_enabled or has_scheme_feishu_override)
+            and (eff_feishu_webhook or has_feishu_app_triplet)
+        )
+
         scheme_mini_on = _as_bool(scheme.get("mini_enabled"), True)
         use_wx_mini = bool(
             scheme_mini_on
@@ -636,6 +675,7 @@ class SMZDMMonitor:
             use_wxpusher,
             use_pushplus,
             use_wechat_mp,
+            use_feishu,
             use_wx_mini,
             use_custom_wh,
             use_local_wechat,
@@ -656,6 +696,8 @@ class SMZDMMonitor:
                 article_url = product.get("article_url", "")
                 source_article_url = product.get("source_article_url", "")
                 rebate_converted = bool(product.get("rebate_converted"))
+                direct_unwrapped = bool(product.get("direct_unwrapped"))
+                direct_links = product.get("direct_links") or []
                 rebate_info = str(product.get("rebate_info") or "")
                 rebate_tpwd = str(product.get("rebate_tpwd") or "")
                 pic_url = self.normalize_image_url(self.get_product_image_url(product))
@@ -663,12 +705,20 @@ class SMZDMMonitor:
                 matched_kw = product.get("matched_keyword", "")
                 db_id = product.get("db_id") or 0
 
+                plat_names = {"jd": "京东", "taobao": "淘宝/天猫", "pdd": "拼多多", "vip": "唯品会"}
+                primary_btn_label = (
+                    "💸 走我的返利直达"
+                    if rebate_converted
+                    else ("🚀 直达商品/领券页" if direct_unwrapped else "查看详情/领券")
+                )
+
                 card_title = f"【{price_text}】{product_title[:36]}"
                 message_parts = [
                     f"### {product_title}",
                     "",
                     f"- **到手价**: {price_text}",
                     f"- **自购返利**: 💸 {rebate_info}" if rebate_converted and rebate_info else "",
+                    "- **直达模式**: 🚀 已自动剥壳直达商品页" if (direct_unwrapped and not rebate_converted) else "",
                     f"- **专属淘口令**: `{rebate_tpwd}`" if rebate_tpwd else "",
                     f"- **来源渠道**: {mall}",
                     f"- **命中词**: {matched_kw}" if matched_kw else "",
@@ -683,12 +733,25 @@ class SMZDMMonitor:
                         message_parts.append("")
                         message_parts.append(f"![商品图片]({public_image_url})")
 
+                if len(direct_links) > 1:
+                    message_parts.append("")
+                    message_parts.append("**线报内直达链接**:")
+                    for idx, dl in enumerate(direct_links, start=1):
+                        p_name = plat_names.get(dl.get("platform", ""), "商品")
+                        tag = "💸 返利直达" if dl.get("converted") else "🚀 直达链接"
+                        dl_url = dl.get("url") or ""
+                        dl_tpwd = dl.get("tpwd") or ""
+                        if dl_url:
+                            extra = f" | 口令 `{dl_tpwd}`" if dl_tpwd else ""
+                            message_parts.append(f"{idx}. [{tag} · {p_name}]({dl_url}){extra}")
+                        elif dl_tpwd:
+                            message_parts.append(f"{idx}. {tag} · {p_name} 口令: `{dl_tpwd}`")
+
                 if article_url:
                     message_parts.append("")
-                    btn_label = "👉 走我的返利领券下单" if rebate_converted else "👉 立即前往领券/下单"
-                    message_parts.append(f"[{btn_label}]({article_url})")
+                    message_parts.append(f"[{primary_btn_label}]({article_url})")
                 if source_article_url and source_article_url != article_url:
-                    message_parts.append(f"[查看原爆料凑单详情]({source_article_url})")
+                    message_parts.append(f"[查看原线报/凑单说明]({source_article_url})")
 
                 markdown_body = "\n".join(message_parts)
                 context = {
@@ -702,6 +765,7 @@ class SMZDMMonitor:
                     "scheme": scheme.get("name", ""),
                     "keyword": matched_kw,
                     "rebate_converted": rebate_converted,
+                    "direct_unwrapped": direct_unwrapped,
                     "rebate_info": rebate_info,
                     "tpwd": rebate_tpwd,
                 }
@@ -713,6 +777,8 @@ class SMZDMMonitor:
                     bark_lines = [f"💰 {price_text} | {mall}"]
                     if rebate_converted:
                         bark_lines.append(f"💸 已转我的返利 ({rebate_info or '点击直达'})")
+                    elif direct_unwrapped:
+                        bark_lines.append("🚀 已剥壳提取直达链接（点击免二次跳转）")
                     if rebate_tpwd:
                         bark_lines.append(f"📋 淘口令已备好(长按复制): {rebate_tpwd}")
                     bark_lines.append(f"🎯 方案: {scheme.get('name', '')}")
@@ -740,7 +806,7 @@ class SMZDMMonitor:
                         secret=dingtalk_secret,
                         message_type="actionCard",
                         title=card_title,
-                        single_title="💸 走我的返利领券下单" if rebate_converted else "立即去领试用 / 查看好价",
+                        single_title=primary_btn_label,
                         single_url=article_url or "https://www.smzdm.com",
                     )
                     if db_id:
@@ -788,6 +854,66 @@ class SMZDMMonitor:
                         self.db.add_notification_log(scheme["id"], db_id, "wechat_mp", "success" if ok else "failed", "" if ok else err_msg)
                     sent_any = sent_any or ok
 
+                # 5b. 飞书通知（应用直发优先，其次群自定义机器人 Webhook）
+                if use_feishu:
+                    feishu_md_lines = [
+                        f"**{product_title}**",
+                        f"**到手价**：{price_text}",
+                        f"**渠道**：{mall}",
+                    ]
+                    if rebate_converted:
+                        feishu_md_lines.append(f"**自购返利**：💸 {rebate_info or '已走我的返利'}")
+                    elif direct_unwrapped:
+                        feishu_md_lines.append("**直达链接**：🚀 已自动剥壳，点击下方按钮直达")
+                    if rebate_tpwd:
+                        feishu_md_lines.append(f"**淘口令**：`{rebate_tpwd}`")
+                    if matched_kw:
+                        feishu_md_lines.append(f"**命中词**：{matched_kw}")
+                    if product_time:
+                        feishu_md_lines.append(f"**发布时间**：{product_time}")
+                    if len(direct_links) > 1:
+                        feishu_md_lines.append("**更多直达入口**：")
+                        for idx, dl in enumerate(direct_links, start=1):
+                            p_name = plat_names.get(dl.get("platform", ""), "商品")
+                            tag = "💸 返利" if dl.get("converted") else "🚀 直达"
+                            dl_url = dl.get("url") or ""
+                            dl_tpwd = dl.get("tpwd") or ""
+                            if dl_url:
+                                extra = f"（口令 `{dl_tpwd}`）" if dl_tpwd else ""
+                                feishu_md_lines.append(f"{idx}. [{tag}·{p_name}]({dl_url}){extra}")
+                            elif dl_tpwd:
+                                feishu_md_lines.append(f"{idx}. {tag}·{p_name} 口令：`{dl_tpwd}`")
+                    feishu_md = "\n".join(feishu_md_lines)
+                    card_tpl = "orange" if rebate_converted else ("blue" if direct_unwrapped else "green")
+                    if use_feishu_app:
+                        ok, err_msg = await self.feishu_app_notifier.send_card(
+                            app_id=feishu_app_id,
+                            app_secret=feishu_app_secret,
+                            chat_id=eff_feishu_chat_id,
+                            title=card_title,
+                            markdown=feishu_md,
+                            url=article_url or "https://www.smzdm.com",
+                            btn_text=primary_btn_label,
+                            secondary_url=source_article_url,
+                            secondary_btn_text="查看原线报",
+                            template=card_tpl,
+                        )
+                    else:
+                        ok, err_msg = await self.feishu_notifier.send_card(
+                            webhook=eff_feishu_webhook,
+                            secret=feishu_secret,
+                            title=card_title,
+                            markdown=feishu_md,
+                            url=article_url or "https://www.smzdm.com",
+                            btn_text=primary_btn_label,
+                            secondary_url=source_article_url,
+                            secondary_btn_text="查看原线报",
+                            template=card_tpl,
+                        )
+                    if db_id:
+                        self.db.add_notification_log(scheme["id"], db_id, "feishu", "success" if ok else "failed", "" if ok else err_msg)
+                    sent_any = sent_any or ok
+
                 # 6. 小程序 - 官方订阅消息
                 if use_wx_mini:
                     ok, err_msg = await self.wx_cloud_notifier.send_mini_subscribe(
@@ -817,6 +943,8 @@ class SMZDMMonitor:
                         "deal": {
                             **context,
                             "url": article_url,
+                            "source_url": source_article_url,
+                            "direct_links": direct_links,
                             "image_url": pic_url,
                         },
                     }
@@ -909,6 +1037,8 @@ class SMZDMMonitor:
         await self.bark_notifier.close()
         await self.pushplus_notifier.close()
         await self.wx_cloud_notifier.close()
+        await self.feishu_notifier.close()
+        await self.feishu_app_notifier.close()
         await self.custom_webhook_notifier.close()
         await self.wxpusher_notifier.close()
         await self.wechat_notifier.close()

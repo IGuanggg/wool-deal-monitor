@@ -52,6 +52,22 @@ const SCOPE_LABELS = {
   hxm5: "线报屋",
 };
 
+const CHANNEL_META = {
+  feishu: { icon: "🐦", label: "飞书", badgeClass: "border-sky-500/40 bg-sky-500/10 text-sky-500" },
+  bark: { icon: "📱", label: "Bark", badgeClass: "border-emerald-500/40 bg-emerald-500/10 text-emerald-500" },
+  dingtalk: { icon: "💬", label: "钉钉", badgeClass: "border-blue-500/40 bg-blue-500/10 text-blue-500" },
+  wxpusher: { icon: "📢", label: "WxPusher", badgeClass: "border-green-500/40 bg-green-500/10 text-green-500" },
+  pushplus: { icon: "📢", label: "PushPlus", badgeClass: "border-green-500/40 bg-green-500/10 text-green-500" },
+  wechat_mp: { icon: "💚", label: "公众号", badgeClass: "border-green-500/40 bg-green-500/10 text-green-500" },
+  wx_mini: { icon: "🧩", label: "小程序", badgeClass: "border-violet-500/40 bg-violet-500/10 text-violet-500" },
+  custom_webhook: { icon: "🔗", label: "Webhook", badgeClass: "border-amber-500/40 bg-amber-500/10 text-amber-500" },
+  wechat: { icon: "💬", label: "微信", badgeClass: "border-green-500/40 bg-green-500/10 text-green-500" },
+};
+
+function isDirectEcommerceUrl(url = "") {
+  return /(jd\.com|3\.cn|taobao\.com|tmall\.com|tb\.cn|yangkeduo\.com|pinduoduo\.com|vip\.com)/i.test(String(url));
+}
+
 function moneyRange(keyword) {
   if (!keyword) return "不限";
   if ((keyword.price_min || 0) <= 0 && Number(keyword.price_max) >= 999999) return "不限价格";
@@ -201,6 +217,7 @@ function MetricCard({ label, value, icon: Icon, color, onClick }) {
 function ProductRow({ product, onConvertRebate, converting }) {
   const srcLabel = SOURCE_LABELS[product.source] || "值得买";
   const hasRebate = Boolean(product.rebate_converted);
+  const isXianbaoDirect = !hasRebate && ["hxm5", "xianbao", "rss"].includes(product.source) && isDirectEcommerceUrl(product.article_url);
   return (
     <div className="group/prod flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 p-3 transition-colors hover:bg-muted/40 hover:border-primary/30">
       <a
@@ -216,6 +233,11 @@ function ProductRow({ product, onConvertRebate, converting }) {
           {hasRebate && (
             <Badge variant="success" className="px-1.5 py-0 text-[10px]">
               💸 {product.rebate_info || "已走返利"}
+            </Badge>
+          )}
+          {isXianbaoDirect && (
+            <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+              🚀 已直达
             </Badge>
           )}
           <strong className="block truncate text-sm group-hover/prod:text-primary transition-colors">
@@ -404,7 +426,7 @@ function DetailView({
           </Button>
         </CardHeader>
         <CardContent className="pt-0">
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
             {channelSummary.map((ch) => (
               <button
                 key={ch.id}
@@ -416,7 +438,7 @@ function DetailView({
                   <span className={`size-2.5 rounded-full ${ch.ready ? "bg-green-500" : "bg-muted-foreground/40"}`} />
                   <div>
                     <div className="text-xs font-medium">{ch.label}</div>
-                    <div className="text-[11px] text-muted-foreground">{ch.ready ? "已就绪" : "点击配置"}</div>
+                    <div className="text-[11px] text-muted-foreground">{ch.hint || (ch.ready ? "已就绪" : "点击配置")}</div>
                   </div>
                 </div>
               </button>
@@ -424,6 +446,54 @@ function DetailView({
           </div>
         </CardContent>
       </Card>
+
+      {(detail.notification_logs || []).length > 0 && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">最近通知推送记录</CardTitle>
+            <CardDescription>展示最近 30 条各渠道送达情况（含 🐦 飞书 / Bark / 钉钉 / 公众号 / 小程序）</CardDescription>
+          </CardHeader>
+          <CardContent className="flex max-h-[260px] flex-col gap-1.5 overflow-auto pt-0">
+            {(detail.notification_logs || []).map((log) => {
+              const meta = CHANNEL_META[log.notification_type] || {
+                icon: "🔔",
+                label: log.notification_type || "未知渠道",
+                badgeClass: "border-border bg-muted/40 text-muted-foreground",
+              };
+              const isOk = log.status === "success";
+              return (
+                <div
+                  key={log.id}
+                  className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/15 px-3 py-2 text-xs"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}>
+                      <span>{meta.icon}</span>
+                      <span>{meta.label}</span>
+                    </span>
+                    <span className="truncate text-foreground">
+                      {log.article_title || `商品 #${log.product_id}`}
+                    </span>
+                    {!isOk && log.error_message && (
+                      <span className="hidden truncate text-[11px] text-destructive sm:inline" title={log.error_message}>
+                        ({log.error_message})
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <Badge variant={isOk ? "success" : "destructive"} className="px-1.5 py-0 text-[10px]">
+                      {isOk ? "成功" : "失败"}
+                    </Badge>
+                    <span className="text-[11px] text-muted-foreground tabular-nums">
+                      {String(log.sent_at || "").slice(5, 16)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }
@@ -438,7 +508,7 @@ function WelcomeView({ onNewScheme, onOpenPresets }) {
       <div className="flex flex-col gap-2">
         <h2 className="text-2xl font-bold">开始监控母婴试用与多品类好价</h2>
         <p className="max-w-lg text-sm text-muted-foreground">
-          支持「什么值得买 + 线报酷 + 线报屋推送 + 自定义 RSS」三源聚合监控，秒推 Bark、钉钉、微信公众号与小程序。
+          支持「什么值得买 + 线报酷 + 线报屋推送 + 自定义 RSS」多源聚合监控，秒推飞书、Bark、钉钉、微信公众号与小程序。
         </p>
       </div>
       <div className="flex flex-wrap justify-center gap-3">
@@ -535,6 +605,15 @@ export default function App() {
   const channelSummary = useMemo(() => {
     const val = (k) => globalSettings?.[k]?.value || "";
     const barkReady = isTrue(val("bark_enabled") || "true", true) && Boolean(val("bark_url") || detail?.bark_url);
+    const feishuSchemeOverride = Boolean(detail?.feishu_chat_id || detail?.feishu_webhook);
+    const feishuAppReady = Boolean(val("feishu_app_id") && val("feishu_app_secret") && (detail?.feishu_chat_id || val("feishu_chat_id")));
+    const feishuWebhookReady = Boolean(detail?.feishu_webhook || val("feishu_webhook"));
+    const feishuReady =
+      (isTrue(val("feishu_enabled"), false) || feishuSchemeOverride) &&
+      (feishuAppReady || feishuWebhookReady);
+    const feishuHint = feishuReady
+      ? (detail?.feishu_chat_id ? "方案分群(应用)" : detail?.feishu_webhook ? "方案专属群" : feishuAppReady ? "应用直发" : "群机器人")
+      : "点击配置";
     const dingtalkReady = Boolean(val("dingtalk_webhook") || detail?.dingtalk_webhook);
     const mpReady =
       Boolean(val("wxpusher_app_token") && val("wxpusher_uid")) ||
@@ -546,6 +625,7 @@ export default function App() {
 
     return [
       { id: "bark", label: "📱 Bark (iOS)", ready: barkReady },
+      { id: "feishu", label: "🐦 飞书推送", ready: feishuReady, hint: feishuHint },
       { id: "dingtalk", label: "💬 钉钉机器人", ready: dingtalkReady },
       { id: "mp", label: "📢 公众号推送", ready: mpReady },
       { id: "mini", label: "🧩 小程序推送", ready: miniReady },

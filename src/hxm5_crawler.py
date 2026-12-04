@@ -15,7 +15,9 @@ hxm5 的 /api 有两道门槛，缺一个都只会拿到 {"code":404} 或直接�
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
+import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -24,6 +26,9 @@ from urllib.parse import quote, urlencode
 import aiohttp
 
 from .xianbao_crawler import parse_deal_price, strip_html
+
+_HREF_RE = re.compile(r"""href\s*=\s*['"](https?://[^'"]+)['"]""", re.IGNORECASE)
+_RAW_URL_RE = re.compile(r"https?://[^\s<>\"'()（）【】\[\]]+")
 
 logger = logging.getLogger(__name__)
 
@@ -117,12 +122,20 @@ class Hxm5Crawler:
         return rows if isinstance(rows, list) else []
 
     def _normalize(self, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        raw_html = html_lib.unescape(str(row.get("Content") or ""))
         title = strip_html(row.get("Title") or "")
-        content = strip_html(row.get("Content") or "")
+        content = strip_html(raw_html)
         if not title and not content:
             return None
         if not title:
             title = content[:40]
+
+        # 在 strip_html 剥掉 <a href> 之前先捞出正文里所有真实外链（京东/淘宝/拼多多/短链）
+        extracted_links: List[str] = []
+        for match in _HREF_RE.findall(raw_html) + _RAW_URL_RE.findall(raw_html):
+            cleaned_u = match.strip().rstrip(".,;\"'）】>")
+            if cleaned_u and cleaned_u not in extracted_links:
+                extracted_links.append(cleaned_u)
 
         raw_id = str(row.get("ID") or "").strip()
         if not raw_id:
@@ -154,6 +167,8 @@ class Hxm5Crawler:
             "article_id": f"hxm5_{raw_id}",
             "article_title": title,
             "article_summary": content,
+            "raw_content": raw_html[:4000],
+            "extracted_links": extracted_links,
             "article_price": price_display,
             "parsed_price": parsed_price,
             "article_mall": mall,
