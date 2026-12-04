@@ -3,60 +3,60 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --background: 210 40% 98%;
-  --foreground: 222 47% 11%;
+  --background: 220 28% 97%;
+  --foreground: 224 38% 12%;
   --card: 0 0% 100%;
-  --card-foreground: 222 47% 11%;
+  --card-foreground: 224 38% 12%;
   --popover: 0 0% 100%;
-  --popover-foreground: 222 47% 11%;
-  --primary: 199 89% 48%;
+  --popover-foreground: 224 38% 12%;
+  --primary: 221 83% 53%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 215 28% 17%;
-  --secondary-foreground: 210 40% 98%;
-  --muted: 210 40% 96%;
-  --muted-foreground: 215 16% 47%;
-  --accent: 199 89% 48%;
-  --accent-foreground: 0 0% 100%;
-  --destructive: 0 84% 60%;
+  --secondary: 220 20% 93%;
+  --secondary-foreground: 224 32% 20%;
+  --muted: 220 22% 94%;
+  --muted-foreground: 220 14% 46%;
+  --accent: 220 24% 92%;
+  --accent-foreground: 224 38% 14%;
+  --destructive: 0 76% 54%;
   --destructive-foreground: 0 0% 100%;
-  --border: 214 32% 91%;
-  --input: 214 32% 91%;
-  --ring: 199 89% 48%;
-  --radius: 0.5rem;
-  --sidebar: 0 0% 98%;
-  --sidebar-foreground: 240 10% 3.9%;
-  --sidebar-accent: 240 5% 96%;
-  --sidebar-accent-foreground: 240 6% 10%;
-  --sidebar-border: 220 13% 91%;
-  --sidebar-ring: 199 89% 48%;
+  --border: 220 20% 89%;
+  --input: 220 20% 87%;
+  --ring: 221 83% 53%;
+  --radius: 0.75rem;
+  --sidebar: 220 25% 98.5%;
+  --sidebar-foreground: 224 32% 16%;
+  --sidebar-accent: 221 40% 94%;
+  --sidebar-accent-foreground: 224 38% 12%;
+  --sidebar-border: 220 20% 90%;
+  --sidebar-ring: 221 83% 53%;
 }
 
 .dark {
-  --background: 222 47% 7%;
-  --foreground: 210 40% 98%;
-  --card: 222 47% 11%;
-  --card-foreground: 210 40% 98%;
-  --popover: 222 47% 11%;
-  --popover-foreground: 210 40% 98%;
-  --primary: 199 89% 48%;
+  --background: 226 36% 6%;
+  --foreground: 214 32% 96%;
+  --card: 225 30% 9.2%;
+  --card-foreground: 214 32% 96%;
+  --popover: 225 32% 10%;
+  --popover-foreground: 214 32% 96%;
+  --primary: 217 91% 60%;
   --primary-foreground: 0 0% 100%;
-  --secondary: 215 28% 17%;
-  --secondary-foreground: 210 40% 98%;
-  --muted: 215 28% 17%;
-  --muted-foreground: 217 11% 65%;
-  --accent: 199 89% 48%;
-  --accent-foreground: 0 0% 100%;
-  --destructive: 0 72% 51%;
+  --secondary: 224 24% 15.5%;
+  --secondary-foreground: 214 32% 94%;
+  --muted: 224 26% 13.5%;
+  --muted-foreground: 218 15% 63%;
+  --accent: 224 24% 16.5%;
+  --accent-foreground: 214 32% 96%;
+  --destructive: 0 72% 55%;
   --destructive-foreground: 0 0% 100%;
-  --border: 215 28% 17%;
-  --input: 215 28% 17%;
-  --ring: 199 89% 48%;
-  --sidebar: 222 47% 11%;
-  --sidebar-foreground: 210 40% 98%;
-  --sidebar-accent: 215 28% 17%;
-  --sidebar-accent-foreground: 210 40% 98%;
-  --sidebar-border: 215 28% 17%;
-  --sidebar-ring: 199 89% 48%;
+  --border: 224 22% 16.5%;
+  --input: 224 22% 18%;
+  --ring: 217 91% 60%;
+  --sidebar: 226 34% 7.8%;
+  --sidebar-foreground: 214 28% 92%;
+  --sidebar-accent: 224 28% 14.5%;
+  --sidebar-accent-foreground: 214 32% 98%;
+  --sidebar-border: 224 24% 14.5%;
+  --sidebar-ring: 217 91% 60%;
 }
 
 @theme inline {
@@ -106,7 +106,40 @@
   }
   body {
     background-color: hsl(var(--background));
+    background-image:
+      radial-gradient(ellipse 80% 50% at 15% -10%, hsl(var(--primary) / 0.08), transparent 65%),
+      radial-gradient(ellipse 60% 45% at 90% 0%, hsl(160 84% 39% / 0.06), transparent 60%);
+    background-attachment: fixed;
     color: hsl(var(--foreground));
-    font-family: Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
+}
+
+.bg-dot-grid {
+  background-image: radial-gradient(hsl(var(--foreground) / 0.08) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+.glass-surface {
+  background: hsl(var(--card) / 0.82);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Subtle refined scrollbars */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: hsl(var(--muted-foreground) / 0.22);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.4);
 }

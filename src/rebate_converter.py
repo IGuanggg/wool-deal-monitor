@@ -585,7 +585,7 @@ class RebateConverter:
         if (not click_url or not click_url.startswith("http")) and not tpwd:
             return None
         return {
-            "rebate_url": click_url if click_url.startswith("http") else target,
+            "rebate_url": click_url if click_url.startswith(("https://", "http://")) else "",
             "tpwd": tpwd or "",
             "commission_rate": _deep_find_first(payload, ("commission_rate", "income_rate")) or "",
             "commission_amount": _deep_find_first(payload, ("commission_amount", "income_info")) or "",
@@ -664,13 +664,13 @@ class RebateConverter:
                     data = await resp.json(content_type=None)
                     short_url = normalize_scheme_url(
                         _deep_find_first(
-                            data, ("shorturl", "coupon_click_url", "item_url", "short_url", "url")
+                            data, ("shorturl", "coupon_click_url", "short_url", "url")
                         )
                     )
                     tpwd = _deep_find_first(data, ("tkl", "tpwd", "model"))
                     if short_url or tpwd:
                         return {
-                            "rebate_url": short_url if short_url.startswith("http") else target,
+                            "rebate_url": short_url if short_url.startswith(("https://", "http://")) else "",
                             "tpwd": tpwd,
                             "commission_rate": _deep_find_first(data, ("max_commission_rate", "tkrate", "commission_rate")),
                             "commission_amount": _deep_find_first(data, ("tkmoney", "commission")),
@@ -718,7 +718,7 @@ class RebateConverter:
                         tpwd = d.get("tpwd") or d.get("long_tpwd") or ""
                         if rebate_url or tpwd:
                             return {
-                                "rebate_url": rebate_url if rebate_url.startswith("http") else target,
+                                "rebate_url": rebate_url if rebate_url.startswith(("https://", "http://")) else "",
                                 "tpwd": tpwd,
                                 "commission_rate": str(d.get("max_commission_rate") or ""),
                                 "commission_amount": str(d.get("commission") or ""),
@@ -832,7 +832,7 @@ class RebateConverter:
                 tpwd = _deep_find_first(data, ("tpwd", "tkl", "tao_pwd"))
                 if rebate_url or tpwd:
                     return {
-                        "rebate_url": rebate_url if rebate_url.startswith("http") else target,
+                        "rebate_url": rebate_url if rebate_url.startswith(("https://", "http://")) else "",
                         "tpwd": tpwd,
                         "commission_rate": _deep_find_first(data, ("commission_rate", "commissionShare", "rate")),
                         "commission_amount": _deep_find_first(data, ("commission", "commission_amount", "rebate")),
@@ -915,19 +915,23 @@ class RebateConverter:
                 or await self._convert_via_custom_api(unwrapped, plat, cfg)
             )
 
-        if result:
-            final_rebate_url = normalize_scheme_url(str(result.get("rebate_url") or ""))
+        result = result or {}
+        final_rebate_url = normalize_scheme_url(str(result.get("rebate_url") or ""))
+        if final_rebate_url == unwrapped or not final_rebate_url.startswith(("http://", "https://")):
+            final_rebate_url = ""
+        if final_rebate_url or result.get("tpwd"):
             return {
                 "converted": True,
                 "platform": plat,
                 "provider": result.get("provider", ""),
                 "original_url": text,
                 "unwrapped_url": unwrapped,
-                "final_url": final_rebate_url if final_rebate_url.startswith("http") else unwrapped,
+                "final_url": final_rebate_url,
+                "rebate_url": final_rebate_url,
                 "tpwd": result.get("tpwd", ""),
                 "commission_rate": result.get("commission_rate", ""),
                 "commission_amount": result.get("commission_amount", ""),
-                "message": f"已通过【{result.get('provider')}】成功转为你的专属返利链接",
+                "message": "已生成推广链接" if final_rebate_url else "已生成推广口令，请复制到淘宝使用",
             }
 
         return {
@@ -967,7 +971,7 @@ class RebateConverter:
         if not is_xianbao_source and not rebate_on:
             return product
 
-        original_source_url = str(product.get("article_url") or "")
+        original_source_url = str(product.get("source_article_url") or product.get("article_url") or "")
         xianbao_base = cfg.get("xianbao_base_url") or "https://new.xianbao.fun"
         raw_targets = await self.extract_all_product_targets(product, xianbao_base_url=xianbao_base)
         if not raw_targets:
@@ -1018,6 +1022,9 @@ class RebateConverter:
 
             # 如果剥壳后仍然是原线报壳域名（未能剥出真实电商链且未转链），则不当作直达链覆盖原链接
             final_url = normalize_scheme_url(str(conv.get("final_url") or ""))
+            rebate_url = final_url if conv.get("converted") else ""
+            if not final_url and conv.get("tpwd"):
+                final_url = str(conv.get("unwrapped_url") or "")
             final_plat = detect_ecommerce_platform(final_url) if final_url else str(conv.get("platform") or plat)
             if not conv.get("converted") and final_plat in {"hxm5", "xianbao", "unknown"} and not conv.get("tpwd"):
                 continue
@@ -1025,6 +1032,7 @@ class RebateConverter:
             entry = {
                 "url": final_url if final_url.startswith(("http://", "https://")) else "",
                 "tpwd": tpwd,
+                "rebate_url": rebate_url,
                 "converted": bool(conv.get("converted")),
                 "provider": str(conv.get("provider") or ""),
                 "platform": str(conv.get("platform") or plat),
@@ -1033,7 +1041,7 @@ class RebateConverter:
             }
             if entry["url"] or entry["tpwd"]:
                 direct_links.append(entry)
-                if entry["converted"] and best_converted is None:
+                if entry["converted"] and (best_converted is None or (rebate_url and not best_converted["rebate_url"])):
                     best_converted = entry
                 if entry["url"] and first_direct_http is None:
                     first_direct_http = entry
@@ -1049,6 +1057,7 @@ class RebateConverter:
         if chosen.get("url"):
             product["article_url"] = chosen["url"]
             product["direct_unwrapped"] = True
+        product["rebate_url"] = chosen["rebate_url"]
         product["rebate_converted"] = bool(chosen.get("converted"))
         product["rebate_provider"] = chosen.get("provider", "")
         product["rebate_tpwd"] = chosen.get("tpwd", "")

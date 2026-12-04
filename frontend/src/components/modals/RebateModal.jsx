@@ -453,7 +453,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                           size="sm"
                           variant="outline"
                           className="h-7 px-2 text-xs"
-                          onClick={() => copyText(washResult.final_url, "返利链接")}
+                          onClick={() => copyText(washResult.final_url, washResult.rebate_url ? "推广链接" : "商品链接")}
                         >
                           <Copy size={12} /> 复制
                         </Button>
@@ -464,7 +464,7 @@ export default function RebateModal({ initialTab = "config", onClose }) {
                             rel="noreferrer"
                             className="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground"
                           >
-                            直达购买 <ExternalLink size={12} />
+                            {washResult.rebate_url ? "返利直达" : "打开链接"} <ExternalLink size={12} />
                           </a>
                         )}
                       </div>

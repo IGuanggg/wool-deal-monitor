@@ -6,6 +6,7 @@
 import json
 import os
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional
@@ -217,6 +218,41 @@ class DatabaseManager:
                 )
             ''')
 
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS notification_outbox (
+                    product_id INTEGER NOT NULL REFERENCES product_history(id) ON DELETE CASCADE,
+                    channel TEXT NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL,
+                    PRIMARY KEY(product_id, channel)
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS source_crawl_health (
+                    scheme_id INTEGER NOT NULL REFERENCES monitor_schemes(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL,
+                    last_attempt_at TEXT DEFAULT '',
+                    last_success_at TEXT DEFAULT '',
+                    last_error_at TEXT DEFAULT '',
+                    last_status TEXT NOT NULL DEFAULT 'never',
+                    last_item_count INTEGER NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT DEFAULT '',
+                    PRIMARY KEY(scheme_id, source)
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS keyword_source_baselines (
+                    keyword_id INTEGER NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
+                    source TEXT NOT NULL,
+                    initialized_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(keyword_id, source)
+                )
+            """)
+
             # 全局配置表
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS global_settings (
@@ -240,6 +276,22 @@ class DatabaseManager:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_history_keyword ON product_history(keyword_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_history_article ON product_history(article_id)")
 
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_logs_product_channel ON notification_logs(product_id, notification_type)")
+            if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
+                conn.execute("""
+                    UPDATE keywords SET exclude_words='成人|老人|宠物|狗用|猫用|整箱|囤货|6包|8包'
+                    WHERE exclude_words='成人|老人|宠物|狗|猫|整箱|囤货|6包|8包'
+                    AND keyword IN ('纸尿裤 试用', '拉拉裤 试用')
+                    AND scheme_id IN (SELECT id FROM monitor_schemes WHERE category='baby_trial'
+                                      AND name='🍼 纸尿裤/拉拉裤试用车')
+                """)
+                conn.execute("""
+                    UPDATE keywords SET exclude_words='宠物|狗用|猫用|老人|成人'
+                    WHERE exclude_words='宠物|狗|猫|老人|成人' AND keyword='婴儿隔尿垫 试用'
+                    AND scheme_id IN (SELECT id FROM monitor_schemes WHERE category='baby_trial'
+                                      AND name='🥛 奶粉新客礼 & 孕产喂养试用')
+                """)
+                conn.execute("PRAGMA user_version=1")
             conn.commit()
 
     def _ensure_columns(self, cursor: sqlite3.Cursor, table: str, columns: Dict[str, str]) -> None:
@@ -461,15 +513,19 @@ class DatabaseManager:
             )
             return cursor.fetchone() is not None
 
-    def add_product(self, scheme_id: int, keyword_id: int, product_data: Dict) -> Optional[int]:
+    def add_product(self, scheme_id: int, keyword_id: int, product_data: Dict, channels=()) -> Optional[int]:
         """添加商品记录（同一方案内同一 article_id 不重复入库推送）"""
         article_id = str(product_data.get("article_id", "")).strip()
         if not article_id:
             return None
-        if self.has_scheme_product_seen(scheme_id, article_id):
-            return None
         try:
             with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute(
+                    "SELECT 1 FROM product_history WHERE scheme_id=? AND article_id=?",
+                    (scheme_id, article_id),
+                ).fetchone():
+                    return None
                 cursor = conn.cursor()
                 cursor.execute('''
                     INSERT OR IGNORE INTO product_history
@@ -488,9 +544,68 @@ class DatabaseManager:
                     product_data.get("source", "smzdm"),
                     json.dumps(product_data, ensure_ascii=False),
                 ))
-                return cursor.lastrowid if cursor.rowcount > 0 else None
+                if not cursor.rowcount:
+                    return None
+                product_id = cursor.lastrowid
+                expires_at = int(time.time()) + 3600
+                conn.executemany(
+                    "INSERT INTO notification_outbox(product_id, channel, expires_at) VALUES (?, ?, ?)",
+                    [(product_id, channel, expires_at) for channel in channels],
+                )
+                return product_id
         except sqlite3.IntegrityError:
             return None
+
+    def due_deliveries(self, scheme_id: int) -> List[Dict]:
+        now = int(time.time())
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("""
+                INSERT INTO notification_logs(scheme_id, product_id, notification_type, status, error_message)
+                SELECT p.scheme_id, q.product_id, q.channel, 'failed', '超过一小时补发时限'
+                FROM notification_outbox q JOIN product_history p ON p.id=q.product_id
+                WHERE p.scheme_id=? AND q.expires_at<=? AND q.next_attempt<=?
+            """, (scheme_id, now, now))
+            conn.execute("""
+                DELETE FROM notification_outbox WHERE expires_at<=? AND next_attempt<=?
+                AND product_id IN (SELECT id FROM product_history WHERE scheme_id=?)
+            """, (now, now, scheme_id))
+            return [dict(row) for row in conn.execute("""
+                SELECT q.*, p.raw_data FROM notification_outbox q
+                JOIN product_history p ON p.id=q.product_id
+                WHERE p.scheme_id=? AND q.next_attempt<=? AND q.expires_at>?
+                ORDER BY q.next_attempt, q.product_id, q.channel LIMIT 200
+            """, (scheme_id, now, now))]
+
+    def claim_delivery(self, job: Dict) -> bool:
+        now = int(time.time())
+        with self.connect() as conn:
+            return conn.execute("""
+                UPDATE notification_outbox SET attempts=attempts+1, next_attempt=?
+                WHERE product_id=? AND channel=? AND attempts=? AND next_attempt<=? AND expires_at>?
+            """, (now + 300, job["product_id"], job["channel"], job["attempts"], now, now)).rowcount == 1
+
+    def finish_delivery(self, scheme_id: int, job: Dict, status: str, error: str = "") -> None:
+        attempt = job["attempts"] + 1
+        key = (job["product_id"], job["channel"], attempt)
+        with self.connect() as conn:
+            if status == "failed":
+                delay = min(600, 30 * 2 ** min(attempt - 1, 5))
+                changed = conn.execute("""
+                    UPDATE notification_outbox SET next_attempt=MIN(?, expires_at)
+                    WHERE product_id=? AND channel=? AND attempts=?
+                """, (int(time.time()) + delay, *key)).rowcount
+            else:
+                changed = conn.execute("""
+                    DELETE FROM notification_outbox WHERE product_id=? AND channel=? AND attempts=?
+                """, key).rowcount
+            if changed:
+                conn.execute("""
+                    INSERT INTO notification_logs(scheme_id, product_id, notification_type, status, error_message)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (scheme_id, job["product_id"], job["channel"], status, error))
+                if status == "success":
+                    conn.execute("UPDATE product_history SET is_notified=1 WHERE id=?", (job["product_id"],))
 
     def get_recent_products(self, scheme_id: int, limit: int = 50) -> List[Dict]:
         """获取最近的商品记录"""
@@ -505,7 +620,18 @@ class DatabaseManager:
                 ORDER BY p.created_at DESC
                 LIMIT ?
             ''', (scheme_id, limit))
-            return [dict(row) for row in cursor.fetchall()]
+            products = []
+            for row in cursor.fetchall():
+                item = dict(row)
+                try:
+                    raw = json.loads(item.get("raw_data") or "{}")
+                except (ValueError, TypeError):
+                    raw = {}
+                if isinstance(raw, dict):
+                    for key in ("rebate_url", "rebate_tpwd", "source_article_url"):
+                        item[key] = raw.get(key) or ""
+                products.append(item)
+            return products
 
     def get_product(self, product_id: int) -> Optional[Dict]:
         """获取单条历史商品记录"""
@@ -618,6 +744,12 @@ class DatabaseManager:
                     l.status,
                     l.error_message,
                     l.sent_at,
+                    EXISTS(SELECT 1 FROM notification_outbox q
+                           WHERE q.product_id=l.product_id AND q.channel=l.notification_type
+                           AND q.expires_at>strftime('%s','now') AND l.id=(
+                               SELECT MAX(last.id) FROM notification_logs last
+                               WHERE last.product_id=l.product_id AND last.notification_type=l.notification_type
+                           )) AS awaiting_retry,
                     p.article_title,
                     p.article_price,
                     p.article_url,
@@ -629,6 +761,127 @@ class DatabaseManager:
                 LIMIT ?
             ''', (scheme_id, limit))
             return [dict(row) for row in cursor.fetchall()]
+
+    # 数据源抓取健康度 & 分源首轮基线管理
+    def record_source_crawl(
+        self,
+        scheme_id: int,
+        source: str,
+        ok: bool,
+        item_count: int = 0,
+        error: str = "",
+    ) -> None:
+        """记录方案内单个数据源的一次抓取结果：区分有数据(ok)、空结果(empty)与失败(error)。"""
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        src = (source or "smzdm").strip().lower()
+        clean_err = (error or "").strip()[:240]
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT last_success_at, last_error_at, consecutive_failures FROM source_crawl_health WHERE scheme_id=? AND source=?",
+                (scheme_id, src),
+            ).fetchone()
+            prev_success = row[0] if row else ""
+            prev_err_at = row[1] if row else ""
+            prev_fails = int(row[2] or 0) if row else 0
+
+            if ok:
+                status = "ok" if item_count > 0 else "empty"
+                last_success = now_iso
+                last_error_at = prev_err_at
+                fails = 0
+                err_text = ""
+            else:
+                status = "error"
+                last_success = prev_success
+                last_error_at = now_iso
+                fails = prev_fails + 1
+                err_text = clean_err or "抓取失败"
+
+            conn.execute(
+                """
+                INSERT INTO source_crawl_health (
+                    scheme_id, source, last_attempt_at, last_success_at, last_error_at,
+                    last_status, last_item_count, consecutive_failures, last_error
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scheme_id, source) DO UPDATE SET
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_success_at = excluded.last_success_at,
+                    last_error_at = excluded.last_error_at,
+                    last_status = excluded.last_status,
+                    last_item_count = excluded.last_item_count,
+                    consecutive_failures = excluded.consecutive_failures,
+                    last_error = excluded.last_error
+                """,
+                (scheme_id, src, now_iso, last_success, last_error_at, status, int(item_count), fails, err_text),
+            )
+
+    def get_source_health(
+        self,
+        scheme_id: int,
+        expected_sources: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """返回方案下各数据源的健康状态（含从未成功/尚未抓取的期望来源）。"""
+        with self.connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT * FROM source_crawl_health WHERE scheme_id=?",
+                (scheme_id,),
+            ).fetchall()
+            by_source = {row["source"]: dict(row) for row in rows}
+
+        order = list(expected_sources or [])
+        for src in by_source:
+            if src not in order:
+                order.append(src)
+        if not order:
+            order = ["smzdm", "hxm5", "xianbao"]
+
+        result: List[Dict[str, Any]] = []
+        for src in order:
+            if src in by_source:
+                item = by_source[src]
+                item["never_succeeded"] = not bool(item.get("last_success_at"))
+                result.append(item)
+            else:
+                result.append({
+                    "scheme_id": scheme_id,
+                    "source": src,
+                    "last_attempt_at": "",
+                    "last_success_at": "",
+                    "last_error_at": "",
+                    "last_status": "never",
+                    "last_item_count": 0,
+                    "consecutive_failures": 0,
+                    "last_error": "",
+                    "never_succeeded": True,
+                })
+        return result
+
+    def get_initialized_sources(self, keyword_id: int) -> set:
+        """获取该关键词已建立首轮基线的来源集合。"""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT source FROM keyword_source_baselines WHERE keyword_id=?",
+                (keyword_id,),
+            ).fetchall()
+            return {row[0] for row in rows}
+
+    def has_any_source_baseline(self, keyword_id: int) -> bool:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM keyword_source_baselines WHERE keyword_id=? LIMIT 1",
+                (keyword_id,),
+            ).fetchone()
+            return row is not None
+
+    def mark_source_initialized(self, keyword_id: int, source: str) -> None:
+        src = (source or "smzdm").strip().lower()
+        with self.connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO keyword_source_baselines (keyword_id, source) VALUES (?, ?)",
+                (keyword_id, src),
+            )
 
     # 系统配置管理
     def get_config(self, config_key: str) -> Optional[str]:

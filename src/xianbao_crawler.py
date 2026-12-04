@@ -24,12 +24,12 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 # 匹配线报标题中的真实人民币价格，避免把“24片”“80抽”“50ml”“L码”误判为价格
-_FREE_PATTERNS = re.compile(r"(?:免费领|0元领|零元领|白嫖|0元包邮|0元试用)")
+_FREE_PATTERNS = re.compile(r"(?:(?<![\d.])0元(?:领|包邮|试用)|免费领|零元领|白嫖)")
 _PRICE_PATTERNS = [
     # 明确前缀词：到手1.9 / 实付0.01 / 券后5.9 / 拍下2.9
     re.compile(r"(?:到手价?|实付|拍下|券后|折合|神价|白菜价?|仅需|特价|试用价)\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)"),
     # 明确货币符号：¥1.9 / ￥0.01
-    re.compile(r"[¥￥]\s*(\d+(?:\.\d{1,2})?)(?!\s*(?:折|片|抽|包|罐|克|ml|ML|g|G))"),
+    re.compile(r"[¥￥]\s*(\d+(?:\.\d{1,2})?)(?![\d.]|\s*(?:折|片|抽|包|罐|克|ml|ML|g|G))"),
     # 明确后缀单位：1.9元 / 0.01包邮 / 4.9块
     re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d{1,2})?)\s*(?:元|块|R|r|包邮)(?!\s*(?:券|红包|津贴|猫超卡|立减金))"),
 ]
@@ -47,7 +47,8 @@ def extract_price_from_text(text: str) -> Optional[float]:
     cleaned = strip_html(text)
     if not cleaned:
         return None
-    if _FREE_PATTERNS.search(cleaned):
+    cleaned = re.sub(r"满\s*\d+(?:\.\d+)?\s*元(?:可)?(?:免费领|赠送?|送)", "赠品", cleaned)
+    if _FREE_PATTERNS.search(cleaned) and not re.search(r"满\s*\d|赠品|赠送", cleaned):
         return 0.0
 
     candidates: List[float] = []
@@ -69,17 +70,13 @@ def parse_deal_price(price_field: Any, title_fallback: str = "") -> Optional[flo
     """优先解析独立价格字段，若为空则回退从标题提取。"""
     raw_price = strip_html(price_field)
     if raw_price and raw_price not in {"未知", "价格未知", "暂无报价", "-"}:
-        if _FREE_PATTERNS.search(raw_price) or raw_price in {"免费", "0元"}:
+        if raw_price in {"免费", "0元"}:
             return 0.0
         extracted = extract_price_from_text(raw_price)
         if extracted is not None:
             return extracted
-        numbers = re.findall(r"\d+(?:\.\d+)?", raw_price)
-        if numbers:
-            try:
-                return float(numbers[0])
-            except ValueError:
-                pass
+        if re.fullmatch(r"\d+(?:\.\d+)?", raw_price):
+            return float(raw_price)
     if title_fallback:
         return extract_price_from_text(title_fallback)
     return None
@@ -187,9 +184,11 @@ class XianbaoAggregator:
         )
         mall = f"线报酷·{cate}" if cate else "线报酷"
 
-        raw_price = item.get("price") or item.get("article_price") or ""
+        raw_price = item.get("price")
+        if raw_price in (None, ""):
+            raw_price = item.get("article_price")
         parsed_price = parse_deal_price(raw_price, title)
-        if raw_price and strip_html(raw_price):
+        if strip_html(raw_price):
             price_display = strip_html(raw_price)
         elif parsed_price is not None:
             price_display = "免费领" if parsed_price == 0 else f"约 ¥{parsed_price:g}"
@@ -239,6 +238,7 @@ class XianbaoAggregator:
         price_min: float = 0,
         price_max: float = 999999,
         limit: int = 20,
+        raise_on_error: bool = False,
     ) -> List[Dict[str, Any]]:
         """调用线报酷 /api/v1/search 按关键词检索最新线报。"""
         base = (base_url or "https://new.xianbao.fun").strip().rstrip("/")
@@ -261,9 +261,13 @@ class XianbaoAggregator:
                     retry_after = float(resp.headers.get("Retry-After", "3"))
                     logger.warning("线报酷触发限流 (429)，等待 %.1fs", retry_after)
                     await asyncio.sleep(min(retry_after, 10.0))
+                    if raise_on_error:
+                        raise RuntimeError("HTTP 429 触发限流")
                     return []
                 if resp.status != 200:
                     logger.warning("线报酷请求返回 HTTP %s: %s", resp.status, search_url)
+                    if raise_on_error:
+                        raise RuntimeError(f"HTTP {resp.status}")
                     return []
 
                 payload = await resp.json(content_type=None)
@@ -286,6 +290,8 @@ class XianbaoAggregator:
                 return normalized
         except Exception as exc:
             logger.warning("拉取线报酷关键词 '%s' 异常: %s", keyword, exc)
+            if raise_on_error:
+                raise
             return []
 
     def _parse_rss_xml(self, xml_text: str, feed_url: str) -> List[Dict[str, Any]]:
@@ -379,6 +385,7 @@ class XianbaoAggregator:
         session: aiohttp.ClientSession,
         rss_urls: List[str],
         keyword: str,
+        raise_on_error: bool = False,
     ) -> List[Dict[str, Any]]:
         """拉取自定义 RSS 列表并按关键词筛选。"""
         matched: List[Dict[str, Any]] = []
@@ -386,6 +393,8 @@ class XianbaoAggregator:
             "User-Agent": "Mozilla/5.0 (compatible; BabyWoolMonitor/2.1)",
             "Accept": "application/rss+xml, application/xml, text/xml, */*",
         }
+        success_count = 0
+        errors: List[str] = []
         for raw_url in rss_urls:
             url = (raw_url or "").strip()
             if not url.startswith(("http://", "https://")):
@@ -394,12 +403,17 @@ class XianbaoAggregator:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status != 200:
                         logger.warning("RSS 源返回 HTTP %s: %s", resp.status, url)
+                        errors.append(f"HTTP {resp.status}")
                         continue
                     xml_text = await resp.text(errors="ignore")
                     entries = self._parse_rss_xml(xml_text, url)
+                    success_count += 1
                     for item in entries:
                         if matches_keyword_query(item["article_title"], keyword):
                             matched.append(item)
             except Exception as exc:
                 logger.warning("拉取自定义 RSS 源异常 (%s): %s", url, exc)
+                errors.append(str(exc))
+        if raise_on_error and success_count == 0 and errors:
+            raise RuntimeError("; ".join(errors[:2]))
         return matched

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -37,7 +38,7 @@ from .hxm5_crawler import Hxm5Crawler
 from .rebate_converter import RebateConverter
 from .wechat_notifier import WeChatNotifier
 from .wxpusher_notifier import WxPusherNotifier
-from .xianbao_crawler import XianbaoAggregator, matches_text_rules, parse_deal_price
+from .xianbao_crawler import XianbaoAggregator, parse_deal_price, split_rule_words
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ class SMZDMMonitor:
         self.running = False
         self.tasks: Dict[int, asyncio.Task] = {}
         self._wechat_alert_sent = False
+        self._last_source_outcomes: Dict[int, Dict[str, Dict[str, Any]]] = {}
         try:
             self.max_concurrency = max(1, int(os.getenv("SMZDM_MONITOR_CONCURRENCY", "3")))
         except ValueError:
@@ -85,6 +87,7 @@ class SMZDMMonitor:
         self,
         session: aiohttp.ClientSession,
         keyword: str,
+        raise_on_error: bool = False,
         **params,
     ) -> List[Dict[str, Any]]:
         """拉取什么值得买好价频道商品（保留国内好价1 / 发现2 / 海淘5，剔除好文评测11）。"""
@@ -123,11 +126,18 @@ class SMZDMMonitor:
                                 row["source"] = "smzdm"
                                 deal_rows.append(row)
                         return deal_rows
-                    logger.warning("SMZDM API 返回错误: %s", data.get("error_msg", "未知错误"))
+                    err_msg = str(data.get("error_msg", "未知错误"))
+                    logger.warning("SMZDM API 返回错误: %s", err_msg)
+                    if raise_on_error:
+                        raise RuntimeError(f"SMZDM API 错误: {err_msg}")
                 else:
                     logger.warning("SMZDM HTTP 状态码异常: %s", response.status)
+                    if raise_on_error:
+                        raise RuntimeError(f"HTTP {response.status}")
         except Exception as exc:
             logger.error("请求什么值得买接口异常 (%s): %s", keyword, exc)
+            if raise_on_error:
+                raise
 
         return []
 
@@ -136,25 +146,29 @@ class SMZDMMonitor:
         session: aiohttp.ClientSession,
         keyword_data: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
-        """按关键词的数据源范围（all / smzdm / xianbao）聚合多源线报。"""
+        """按关键词的数据源范围（all / smzdm / hxm5 / xianbao）聚合多源线报，并记录各来源抓取健康度。"""
         keyword = keyword_data["keyword"]
         scope = (keyword_data.get("source_scope") or "all").strip().lower()
         price_min = float(keyword_data.get("price_min") or 0)
-        price_max = float(keyword_data.get("price_max") or 999999)
+        price_max = float(keyword_data["price_max"] if keyword_data.get("price_max") is not None else 999999)
+        scheme_id = keyword_data.get("scheme_id")
+        kw_id = keyword_data.get("id")
 
         fetch_jobs = []
         if scope in ("all", "smzdm"):
-            fetch_jobs.append(
+            fetch_jobs.append((
+                "smzdm",
                 self.fetch_smzdm_products(
                     session,
                     keyword,
+                    raise_on_error=True,
                     category_id=keyword_data.get("category_id", ""),
                     brand_id=keyword_data.get("brand_id", ""),
                     mall_id=keyword_data.get("mall_id", ""),
                     order_type=keyword_data.get("order_type", "time"),
                     limit=20,
-                )
-            )
+                ),
+            ))
 
         if scope in ("all", "hxm5"):
             hxm5_enabled = _as_bool(self.db.get_config("hxm5_enabled"), True)
@@ -169,20 +183,23 @@ class SMZDMMonitor:
                     base_url=hxm5_base,
                     relay_key=os.getenv("HXM5_RELAY_KEY", "").strip(),
                 )
-                fetch_jobs.append(
+                fetch_jobs.append((
+                    "hxm5",
                     crawler.fetch_search(
                         session=session,
                         keyword=keyword,
                         pages=pages,
                         limit=20,
-                    )
-                )
+                        raise_on_error=True,
+                    ),
+                ))
 
         if scope in ("all", "xianbao"):
             xianbao_enabled = _as_bool(self.db.get_config("xianbao_enabled"), True)
             if xianbao_enabled:
                 base_url = self.db.get_config("xianbao_base_url") or "https://new.xianbao.fun"
-                fetch_jobs.append(
+                fetch_jobs.append((
+                    "xianbao",
                     self.xianbao_aggregator.fetch_xianbao_search(
                         session=session,
                         keyword=keyword,
@@ -190,30 +207,44 @@ class SMZDMMonitor:
                         price_min=price_min,
                         price_max=price_max,
                         limit=20,
-                    )
-                )
+                        raise_on_error=True,
+                    ),
+                ))
             raw_rss = self.db.get_config("custom_rss_urls") or ""
             rss_urls = [u.strip() for u in raw_rss.splitlines() if u.strip()]
             if rss_urls:
-                fetch_jobs.append(
+                fetch_jobs.append((
+                    "rss",
                     self.xianbao_aggregator.fetch_custom_rss(
                         session=session,
                         rss_urls=rss_urls,
                         keyword=keyword,
-                    )
-                )
+                        raise_on_error=True,
+                    ),
+                ))
 
         if not fetch_jobs:
             return []
 
-        results = await asyncio.gather(*fetch_jobs, return_exceptions=True)
+        sources = [src for src, _ in fetch_jobs]
+        results = await asyncio.gather(*(coro for _, coro in fetch_jobs), return_exceptions=True)
         combined: List[Dict[str, Any]] = []
-        for res in results:
+        outcomes: Dict[str, Dict[str, Any]] = {}
+        for src, res in zip(sources, results):
             if isinstance(res, Exception):
-                logger.warning("多源抓取子任务异常: %s", res)
+                err_msg = str(res)[:200] or res.__class__.__name__
+                logger.warning("多源抓取子任务异常 [%s]: %s", src, err_msg)
+                outcomes[src] = {"ok": False, "item_count": 0, "error": err_msg}
+                if scheme_id:
+                    self.db.record_source_crawl(int(scheme_id), src, ok=False, item_count=0, error=err_msg)
                 continue
             if isinstance(res, list):
+                outcomes[src] = {"ok": True, "item_count": len(res), "error": ""}
+                if scheme_id:
+                    self.db.record_source_crawl(int(scheme_id), src, ok=True, item_count=len(res))
                 combined.extend(res)
+        if kw_id is not None:
+            self._last_source_outcomes[int(kw_id)] = outcomes
         return combined
 
     def filter_products(
@@ -221,45 +252,33 @@ class SMZDMMonitor:
         products: List[Dict[str, Any]],
         keyword_data: Dict[str, Any],
     ) -> List[Dict[str, Any]]:
-        """执行必含词、排除词黑名单与价格区间精准过滤。"""
-        price_min = float(keyword_data.get("price_min") or 0)
-        price_max = float(keyword_data.get("price_max") or 999999)
-        must_contain = str(keyword_data.get("must_contain") or "")
-        exclude_words = str(keyword_data.get("exclude_words") or "")
-        allow_unknown_price = _as_bool(keyword_data.get("allow_unknown_price"), True)
+        return [product for product in products if self.evaluate_product(product, keyword_data)["accepted"]]
 
-        has_price_limit = price_min > 0 or price_max < 999999
-        filtered: List[Dict[str, Any]] = []
+    def evaluate_product(self, product: Dict[str, Any], rule: Dict[str, Any]) -> Dict[str, Any]:
+        title = self._clean_display_text(product.get("article_title")).lower()
+        summary = self._clean_display_text(product.get("article_summary")).lower()
+        text = f"{title} {summary}"
+        price = product.get("parsed_price")
+        if price is None:
+            price = parse_deal_price(product.get("article_price"), title)
+            product["parsed_price"] = price
 
-        for product in products:
-            title = self._clean_display_text(product.get("article_title"), "")
-            if not title:
-                continue
-
-            if not matches_text_rules(title, must_contain=must_contain, exclude_words=exclude_words):
-                summary = self._clean_display_text(product.get("article_summary"), "")
-                if not summary or not matches_text_rules(
-                    f"{title} {summary}",
-                    must_contain=must_contain,
-                    exclude_words=exclude_words,
-                ):
-                    continue
-
-            parsed_price = product.get("parsed_price")
-            if parsed_price is None:
-                parsed_price = parse_deal_price(product.get("article_price"), title)
-                product["parsed_price"] = parsed_price
-
-            if has_price_limit:
-                if parsed_price is None:
-                    if not allow_unknown_price:
-                        continue
-                elif not (price_min <= parsed_price <= price_max):
-                    continue
-
-            filtered.append(product)
-
-        return filtered
+        excluded = next((word for word in split_rule_words(rule.get("exclude_words")) if word in text), None)
+        required = split_rule_words(rule.get("must_contain"))
+        low = float(rule.get("price_min") or 0)
+        high = float(rule["price_max"] if rule.get("price_max") is not None else 999999)
+        reason = ""
+        if not title:
+            reason = "标题为空"
+        elif excluded:
+            reason = f"命中排除词「{excluded}」"
+        elif required and not any(word in text for word in required):
+            reason = "未命中必含词"
+        elif price is None and not _as_bool(rule.get("allow_unknown_price"), True):
+            reason = "价格未知，规则要求明确价格"
+        elif price is not None and (price < low or (high < 999999 and price > high)):
+            reason = "超出设定价格范围"
+        return {"accepted": not reason, "reason": reason or "通过筛选", "price": price}
 
     def _clean_display_text(self, value: Any, default: str = "") -> str:
         if value is None:
@@ -371,46 +390,70 @@ class SMZDMMonitor:
         keyword_data: Dict[str, Any],
         notify_on_initial: bool = False,
     ) -> List[Dict[str, Any]]:
-        """执行单个关键词的多源抓取、规则过滤与去重入库。"""
+        """执行单个关键词的多源抓取、规则过滤、分源首轮基线与去重入库。"""
         try:
             kw_id = keyword_data["id"]
             is_initial_run = (
                 not _as_bool(keyword_data.get("initialized"), False)
                 and not self.db.has_keyword_history(kw_id)
             )
+            has_source_baselines = self.db.has_any_source_baseline(kw_id)
+            baselined_before = self.db.get_initialized_sources(kw_id) if has_source_baselines else set()
 
             if self.keyword_semaphore is None:
                 self.keyword_semaphore = asyncio.Semaphore(self.max_concurrency)
 
+            self._last_source_outcomes.pop(kw_id, None)
             async with self.keyword_semaphore:
                 raw_products = await self.fetch_products_multi_source(session, keyword_data)
+            outcomes = self._last_source_outcomes.pop(kw_id, None)
 
             filtered_products = self.filter_products(raw_products, keyword_data)
 
+            route_channels = (
+                list(self._notification_routes(self.db.get_scheme(scheme_id) or {}).keys())
+                if filtered_products
+                else []
+            )
             new_products: List[Dict[str, Any]] = []
+            baseline_inserted = 0
+
             for product in filtered_products:
+                src = str(product.get("source") or "smzdm").strip().lower()
                 product["matched_keyword"] = keyword_data["keyword"]
-                product_id = self.db.add_product(scheme_id, kw_id, product)
+                is_source_initial = is_initial_run or (has_source_baselines and src not in baselined_before)
+                channels = () if (is_source_initial and not notify_on_initial) else route_channels
+                product_id = self.db.add_product(scheme_id, kw_id, product, channels)
                 if product_id:
                     product["db_id"] = product_id
-                    new_products.append(product)
-                    logger.info(
-                        "发现新线报 [%s]: %s (%s)",
-                        product.get("source", "smzdm"),
-                        product.get("article_title", "")[:45],
-                        product.get("article_price", ""),
-                    )
+                    if is_source_initial and not notify_on_initial:
+                        baseline_inserted += 1
+                    else:
+                        new_products.append(product)
+                        logger.info(
+                            "发现新线报 [%s]: %s (%s)",
+                            src,
+                            product.get("article_title", "")[:45],
+                            product.get("article_price", ""),
+                        )
 
-            if not _as_bool(keyword_data.get("initialized"), False):
+            succeeded_sources = (
+                {s for s, info in outcomes.items() if info.get("ok")}
+                if outcomes is not None
+                else {str(p.get("source") or "smzdm").strip().lower() for p in raw_products}
+            )
+            for src in succeeded_sources:
+                self.db.mark_source_initialized(kw_id, src)
+
+            if not _as_bool(keyword_data.get("initialized"), False) and (succeeded_sources or outcomes is None):
                 self.db.update_keyword(kw_id, initialized=1)
 
-            if is_initial_run and not notify_on_initial:
+            if baseline_inserted > 0:
                 logger.info(
-                    "关键词 '%s' 首次初始化入库 %s 条基准商品，跳过历史刷屏推送；后续新增将实时推送。",
+                    "关键词 '%s' 分源首轮基线静默入库 %s 条，避免旧线报集中刷屏；后续新增将实时推送。",
                     keyword_data["keyword"],
-                    len(new_products),
+                    baseline_inserted,
                 )
-                return []
 
             return new_products
         except Exception as exc:
@@ -496,9 +539,7 @@ class SMZDMMonitor:
             if isinstance(res, list) and res:
                 all_new.extend(res)
 
-        if all_new:
-            await self._apply_rebate_to_products(all_new)
-            await self.send_notifications(scheme, all_new, allow_when_stopped=True)
+        await self._deliver_scan(scheme, all_new)
         self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
         return {"scanned_keywords": len(keywords), "new_products": len(all_new)}
 
@@ -521,6 +562,7 @@ class SMZDMMonitor:
 
                     keywords = self.db.get_keywords(scheme_id)
                     if not keywords:
+                        await self._deliver_scan(scheme, [])
                         logger.warning("方案 %s 暂无启用关键词", scheme["name"])
                         await asyncio.sleep(max(15, int(scheme.get("refresh_interval") or 60)))
                         continue
@@ -539,9 +581,7 @@ class SMZDMMonitor:
                         if result:
                             all_new_products.extend(result)
 
-                    if all_new_products:
-                        await self._apply_rebate_to_products(all_new_products)
-                        await self.send_notifications(scheme, all_new_products)
+                    await self._deliver_scan(scheme, all_new_products)
 
                     self.db.update_scheme(scheme_id, updated_at=datetime.now().isoformat())
                     logger.info(
@@ -555,64 +595,67 @@ class SMZDMMonitor:
                     logger.error("监控方案 %s 执行异常: %s", scheme_id, exc)
 
                 interval = max(20, int(scheme.get("refresh_interval") or 60))
-                for _ in range(interval):
+                for elapsed in range(interval):
                     if not self.running or scheme_id not in self.tasks:
                         break
                     await asyncio.sleep(1)
+                    if (elapsed + 1) % 15 == 0:
+                        current = self.db.get_scheme(scheme_id)
+                        if current and current["is_active"]:
+                            await self._deliver_scan(current, [])
 
-    async def send_notifications(
-        self,
-        scheme: Dict[str, Any],
-        products: List[Dict[str, Any]],
-        allow_when_stopped: bool = False,
-    ) -> None:
-        """统一分发所有已配置的通知渠道（Bark / 钉钉 / 公众号 / 小程序 / 微信桥接）。"""
-        if not products:
-            return
-
+    def _notification_routes(self, scheme: Dict[str, Any]) -> Dict[str, dict]:
+        settings: Dict[str, str] = {}
+        for key, row in self.db.get_global_settings().items():
+            env_override = os.getenv(f"MONITOR_{key.upper()}")
+            settings[key] = (
+                env_override
+                if (env_override is not None and env_override != "")
+                else str(row.get("value") or "")
+            )
         # 读取全局渠道配置
-        global_dingtalk_webhook = self.db.get_config("dingtalk_webhook") or ""
-        global_dingtalk_secret = self.db.get_config("dingtalk_secret") or ""
+        global_dingtalk_webhook = settings.get("dingtalk_webhook") or ""
+        global_dingtalk_secret = settings.get("dingtalk_secret") or ""
 
-        global_bark_enabled = _as_bool(self.db.get_config("bark_enabled"), True)
-        global_bark_url = self.db.get_config("bark_url") or ""
-        bark_group = self.db.get_config("bark_group") or scheme.get("name") or "好价羊毛监控"
-        bark_level = self.db.get_config("bark_level") or "timeSensitive"
-        bark_sound = self.db.get_config("bark_sound") or ""
+        global_bark_enabled = _as_bool(settings.get("bark_enabled"), True)
+        global_bark_url = settings.get("bark_url") or ""
+        bark_group = settings.get("bark_group") or scheme.get("name") or "好价羊毛监控"
+        bark_level = settings.get("bark_level") or "timeSensitive"
+        bark_sound = settings.get("bark_sound") or ""
 
-        global_wxpusher_token = self.db.get_config("wxpusher_app_token") or ""
-        global_wxpusher_uid = self.db.get_config("wxpusher_uid") or ""
+        global_wxpusher_token = settings.get("wxpusher_app_token") or ""
+        global_wxpusher_uid = settings.get("wxpusher_uid") or ""
 
-        pushplus_enabled = _as_bool(self.db.get_config("pushplus_enabled"), False)
-        pushplus_token = self.db.get_config("pushplus_token") or ""
+        pushplus_enabled = _as_bool(settings.get("pushplus_enabled"), False)
+        pushplus_token = settings.get("pushplus_token") or ""
 
-        wechat_mp_enabled = _as_bool(self.db.get_config("wechat_mp_enabled"), False)
-        wechat_mp_appid = self.db.get_config("wechat_mp_appid") or ""
-        wechat_mp_secret = self.db.get_config("wechat_mp_secret") or ""
-        wechat_mp_tpl_id = self.db.get_config("wechat_mp_template_id") or ""
-        wechat_mp_openids = self.db.get_config("wechat_mp_openids") or ""
-        wechat_mp_data_tpl = self.db.get_config("wechat_mp_data_template") or ""
-        wechat_mp_mini_appid = self.db.get_config("wechat_mp_mini_appid") or ""
-        wechat_mp_mini_page = self.db.get_config("wechat_mp_mini_page") or ""
+        wechat_mp_enabled = _as_bool(settings.get("wechat_mp_enabled"), False)
+        wechat_mp_appid = settings.get("wechat_mp_appid") or ""
+        wechat_mp_secret = settings.get("wechat_mp_secret") or ""
+        wechat_mp_tpl_id = settings.get("wechat_mp_template_id") or ""
+        wechat_mp_openids = settings.get("wechat_mp_openids") or ""
+        wechat_mp_data_tpl = settings.get("wechat_mp_data_template") or ""
+        wechat_mp_mini_appid = settings.get("wechat_mp_mini_appid") or ""
+        wechat_mp_mini_page = settings.get("wechat_mp_mini_page") or ""
 
-        feishu_enabled = _as_bool(self.db.get_config("feishu_enabled"), False)
-        feishu_webhook = self.db.get_config("feishu_webhook") or ""
-        feishu_secret = self.db.get_config("feishu_secret") or ""
-        feishu_app_id = self.db.get_config("feishu_app_id") or ""
-        feishu_app_secret = self.db.get_config("feishu_app_secret") or ""
-        feishu_chat_id = self.db.get_config("feishu_chat_id") or ""
+        feishu_enabled = _as_bool(settings.get("feishu_enabled"), False)
+        feishu_webhook = settings.get("feishu_webhook") or ""
+        feishu_secret = settings.get("feishu_secret") or ""
+        feishu_app_id = settings.get("feishu_app_id") or ""
+        feishu_app_secret = settings.get("feishu_app_secret") or ""
+        feishu_chat_id = settings.get("feishu_chat_id") or ""
 
-        wx_mini_enabled = _as_bool(self.db.get_config("wx_mini_enabled"), False)
-        wx_mini_appid = self.db.get_config("wx_mini_appid") or ""
-        wx_mini_secret = self.db.get_config("wx_mini_secret") or ""
-        wx_mini_tpl_id = self.db.get_config("wx_mini_template_id") or ""
-        wx_mini_openids = self.db.get_config("wx_mini_openids") or ""
-        wx_mini_page = self.db.get_config("wx_mini_page") or "pages/index/index"
-        wx_mini_data_tpl = self.db.get_config("wx_mini_data_template") or ""
+        wx_mini_enabled = _as_bool(settings.get("wx_mini_enabled"), False)
+        wx_mini_appid = settings.get("wx_mini_appid") or ""
+        wx_mini_secret = settings.get("wx_mini_secret") or ""
+        wx_mini_tpl_id = settings.get("wx_mini_template_id") or ""
+        wx_mini_openids = settings.get("wx_mini_openids") or ""
+        wx_mini_page = settings.get("wx_mini_page") or "pages/index/index"
+        wx_mini_data_tpl = settings.get("wx_mini_data_template") or ""
 
-        custom_wh_enabled = _as_bool(self.db.get_config("custom_webhook_enabled"), False)
-        custom_wh_url = self.db.get_config("custom_webhook_url") or ""
-        custom_wh_secret = self.db.get_config("custom_webhook_secret") or ""
+        custom_wh_enabled = _as_bool(settings.get("custom_webhook_enabled"), False)
+        custom_wh_url = settings.get("custom_webhook_url") or ""
+        custom_wh_secret = settings.get("custom_webhook_secret") or ""
 
         # 判断各通道在当前方案是否激活
         dingtalk_webhook = scheme.get("dingtalk_webhook") or global_dingtalk_webhook
@@ -669,319 +712,333 @@ class SMZDMMonitor:
         use_custom_wh = bool(scheme_mini_on and custom_wh_enabled and custom_wh_url)
         use_local_wechat = _as_bool(scheme.get("wechat_enabled"), False)
 
-        if not any([
-            dingtalk_webhook,
-            use_bark,
-            use_wxpusher,
-            use_pushplus,
-            use_wechat_mp,
-            use_feishu,
-            use_wx_mini,
-            use_custom_wh,
-            use_local_wechat,
-        ]):
-            logger.debug("方案 [%s] 未启用任何可用通知渠道，仅入库展示", scheme.get("name"))
-            return
+        routes = {}
+        if use_bark:
+            routes["bark"] = dict(bark_url_or_keys=bark_target, group=bark_group, level=bark_level, sound=bark_sound)
+        if dingtalk_webhook:
+            routes["dingtalk"] = dict(webhook_url=dingtalk_webhook, secret=dingtalk_secret)
+        if use_wxpusher:
+            routes["wxpusher"] = dict(app_token=wxpusher_token, uid=wxpusher_uid)
+        if use_pushplus:
+            routes["pushplus"] = dict(token=pushplus_token)
+        if use_wechat_mp:
+            routes["wechat_mp"] = dict(appid=wechat_mp_appid, secret=wechat_mp_secret, template_id=wechat_mp_tpl_id,
+                                       openids=wechat_mp_openids, data_template_json=wechat_mp_data_tpl,
+                                       mini_appid=wechat_mp_mini_appid, mini_page=wechat_mp_mini_page)
+        if use_feishu:
+            if use_feishu_app:
+                routes["feishu"] = dict(app_id=feishu_app_id, app_secret=feishu_app_secret, chat_id=eff_feishu_chat_id)
+            else:
+                routes["feishu"] = dict(webhook=eff_feishu_webhook, secret=feishu_secret)
+        if use_wx_mini:
+            routes["wx_mini"] = dict(appid=wx_mini_appid, secret=wx_mini_secret, template_id=wx_mini_tpl_id,
+                                     openids=wx_mini_openids, page=wx_mini_page, data_template_json=wx_mini_data_tpl)
+        if use_custom_wh:
+            routes["custom_webhook"] = dict(webhook_url=custom_wh_url, secret=custom_wh_secret)
+        if use_local_wechat:
+            routes["wechat"] = dict(conversation_id=str(scheme.get("wechat_targets") or ""))
+        return routes
 
+    async def _send_channel(self, scheme, product, channel, options):
+        product_title = self._clean_display_text(product.get("article_title"), "未命名好价")[:90]
+        price_text = self.format_price_text(product)
+        mall = self._clean_display_text(product.get("article_mall"), "精选渠道")
+        product_time = self.format_product_time(product)
+        sent_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        article_url = product.get("article_url", "")
+        source_article_url = product.get("source_article_url", "")
+        rebate_converted = bool(product.get("rebate_converted"))
+        direct_unwrapped = bool(product.get("direct_unwrapped"))
+        direct_links = product.get("direct_links") or []
+        rebate_info = str(product.get("rebate_info") or "")
+        rebate_tpwd = str(product.get("rebate_tpwd") or "")
+        pic_url = self.normalize_image_url(self.get_product_image_url(product))
+        source_tag = product.get("source", "smzdm")
+        matched_kw = product.get("matched_keyword", "")
+
+        plat_names = {"jd": "京东", "taobao": "淘宝/天猫", "pdd": "拼多多", "vip": "唯品会"}
+        has_rebate_url = bool(product.get("rebate_url"))
+        primary_btn_label = (
+            "💸 走我的返利直达"
+            if has_rebate_url
+            else ("🚀 直达商品/领券页" if direct_unwrapped else "查看详情/领券")
+        )
+
+        card_title = f"【{price_text}】{product_title[:36]}"
+        message_parts = [
+            f"### {product_title}",
+            "",
+            f"- **到手价**: {price_text}",
+            f"- **自购返利**: 💸 {rebate_info}" if rebate_converted and rebate_info else "",
+            "- **直达模式**: 🚀 已自动剥壳直达商品页" if (direct_unwrapped and not rebate_converted) else "",
+            f"- **专属淘口令**: `{rebate_tpwd}`" if rebate_tpwd else "",
+            f"- **来源渠道**: {mall}",
+            f"- **命中词**: {matched_kw}" if matched_kw else "",
+            f"- **发布时间**: {product_time}" if product_time else "",
+        ]
+        message_parts = [line for line in message_parts if line != ""]
+
+        public_image_url = ""
+        if pic_url and channel == "dingtalk":
+            public_image_url = await self.get_dingtalk_image_url(pic_url)
+            if public_image_url:
+                message_parts.append("")
+                message_parts.append(f"![商品图片]({public_image_url})")
+
+        if len(direct_links) > 1:
+            message_parts.append("")
+            message_parts.append("**线报内直达链接**:")
+            for idx, dl in enumerate(direct_links, start=1):
+                p_name = plat_names.get(dl.get("platform", ""), "商品")
+                tag = "💸 返利直达" if dl.get("rebate_url") else "🚀 直达链接"
+                dl_url = dl.get("url") or ""
+                dl_tpwd = dl.get("tpwd") or ""
+                if dl_url:
+                    extra = f" | 口令 `{dl_tpwd}`" if dl_tpwd else ""
+                    message_parts.append(f"{idx}. [{tag} · {p_name}]({dl_url}){extra}")
+                elif dl_tpwd:
+                    message_parts.append(f"{idx}. {tag} · {p_name} 口令: `{dl_tpwd}`")
+
+        if article_url:
+            message_parts.append("")
+            message_parts.append(f"[{primary_btn_label}]({article_url})")
+        if source_article_url and source_article_url != article_url:
+            message_parts.append(f"[查看原线报/凑单说明]({source_article_url})")
+
+        markdown_body = "\n".join(message_parts)
+        context = {
+            "id": str(product.get("article_id", "")),
+            "title": product_title,
+            "price": price_text,
+            "price_num": product.get("parsed_price"),
+            "mall": mall,
+            "source": source_tag,
+            "time": product_time or sent_time,
+            "scheme": scheme.get("name", ""),
+            "keyword": matched_kw,
+            "rebate_converted": rebate_converted,
+            "rebate_url": product.get("rebate_url") or "",
+            "direct_unwrapped": direct_unwrapped,
+            "rebate_info": rebate_info,
+            "tpwd": rebate_tpwd,
+        }
+
+
+        # 1. Bark (iPhone)
+        if channel == "bark":
+            bark_lines = [f"💰 {price_text} | {mall}"]
+            if rebate_converted:
+                bark_lines.append("💸 通过推广链接购买" if has_rebate_url else "💸 通过下方淘口令购买")
+            elif direct_unwrapped:
+                bark_lines.append("🚀 已剥壳提取直达链接（点击免二次跳转）")
+            if rebate_tpwd:
+                bark_lines.append(f"📋 淘口令已备好(长按复制): {rebate_tpwd}")
+            bark_lines.append(f"🎯 方案: {scheme.get('name', '')}")
+            bark_body = "\n".join(bark_lines)
+            ok, err_msg = await self.bark_notifier.send(
+                **options,
+                title=product_title,
+                body=bark_body,
+                click_url=article_url,
+                icon_url=pic_url,
+                copy_text=rebate_tpwd,
+            )
+            return ok, "" if ok else err_msg
+
+        # 2. 钉钉机器人
+        if channel == "dingtalk":
+            ok = await self.notifier.send_message(
+                **options,
+                message=markdown_body,
+                message_type="actionCard",
+                title=card_title,
+                single_title=primary_btn_label,
+                single_url=article_url or "https://www.smzdm.com",
+            )
+            return ok, "" if ok else "发送失败"
+
+        # 3. 公众号 - WxPusher
+        if channel == "wxpusher":
+            ok = await self.wxpusher_notifier.send_markdown(
+                **options,
+                title=card_title,
+                text=markdown_body,
+                url=article_url,
+            )
+            return ok, "" if ok else "发送失败"
+
+        # 4. 公众号 - PushPlus
+        if channel == "pushplus":
+            ok, err_msg = await self.pushplus_notifier.send_markdown(
+                **options,
+                title=card_title,
+                content=markdown_body,
+            )
+            return ok, "" if ok else err_msg
+
+        # 5. 公众号 - 自有官方模板消息
+        if channel == "wechat_mp":
+            ok, err_msg = await self.wx_cloud_notifier.send_mp_template(
+                **options,
+                context=context,
+                click_url=article_url,
+            )
+            return ok, "" if ok else err_msg
+
+        # 5b. 飞书通知（应用直发优先，其次群自定义机器人 Webhook）
+        if channel == "feishu":
+            feishu_md_lines = [
+                f"**{product_title}**",
+                f"**到手价**：{price_text}",
+                f"**渠道**：{mall}",
+            ]
+            if rebate_converted:
+                feishu_md_lines.append(f"**自购返利**：💸 {rebate_info or '已走我的返利'}")
+            elif direct_unwrapped:
+                feishu_md_lines.append("**直达链接**：🚀 已自动剥壳，点击下方按钮直达")
+            if rebate_tpwd:
+                feishu_md_lines.append(f"**淘口令**：`{rebate_tpwd}`")
+            if matched_kw:
+                feishu_md_lines.append(f"**命中词**：{matched_kw}")
+            if product_time:
+                feishu_md_lines.append(f"**发布时间**：{product_time}")
+            if len(direct_links) > 1:
+                feishu_md_lines.append("**更多直达入口**：")
+                for idx, dl in enumerate(direct_links, start=1):
+                    p_name = plat_names.get(dl.get("platform", ""), "商品")
+                    tag = "💸 返利" if dl.get("rebate_url") else "🚀 直达"
+                    dl_url = dl.get("url") or ""
+                    dl_tpwd = dl.get("tpwd") or ""
+                    if dl_url:
+                        extra = f"（口令 `{dl_tpwd}`）" if dl_tpwd else ""
+                        feishu_md_lines.append(f"{idx}. [{tag}·{p_name}]({dl_url}){extra}")
+                    elif dl_tpwd:
+                        feishu_md_lines.append(f"{idx}. {tag}·{p_name} 口令：`{dl_tpwd}`")
+            feishu_md = "\n".join(feishu_md_lines)
+            card_tpl = "orange" if rebate_converted else ("blue" if direct_unwrapped else "green")
+            if "app_id" in options:
+                ok, err_msg = await self.feishu_app_notifier.send_card(
+                    **options,
+                    title=card_title,
+                    markdown=feishu_md,
+                    url=article_url or "https://www.smzdm.com",
+                    btn_text=primary_btn_label,
+                    secondary_url=source_article_url,
+                    secondary_btn_text="查看原线报",
+                    template=card_tpl,
+                )
+            else:
+                ok, err_msg = await self.feishu_notifier.send_card(
+                    **options,
+                    title=card_title,
+                    markdown=feishu_md,
+                    url=article_url or "https://www.smzdm.com",
+                    btn_text=primary_btn_label,
+                    secondary_url=source_article_url,
+                    secondary_btn_text="查看原线报",
+                    template=card_tpl,
+                )
+            return ok, "" if ok else err_msg
+
+        # 6. 小程序 - 官方订阅消息
+        if channel == "wx_mini":
+            ok, err_msg = await self.wx_cloud_notifier.send_mini_subscribe(
+                **options,
+                context=context,
+                click_url=article_url,
+            )
+            return ok, "" if ok else err_msg
+
+        # 7. 小程序 - 自有云函数 / 后端 Webhook
+        if channel == "custom_webhook":
+            wh_payload = {
+                "event": "new_deal",
+                "sent_at": sent_time,
+                "scheme": {
+                    "id": scheme["id"],
+                    "name": scheme.get("name", ""),
+                    "category": scheme.get("category", "custom"),
+                },
+                "deal": {
+                    **context,
+                    "url": article_url,
+                    "source_url": source_article_url,
+                    "direct_links": direct_links,
+                    "image_url": pic_url,
+                },
+            }
+            ok, err_msg = await self.custom_webhook_notifier.send_event(
+                **options,
+                payload=wh_payload,
+            )
+            return ok, "" if ok else err_msg
+
+        # 8. 本地微信桥接（兼容保留）
+        if channel == "wechat":
+            wechat_image_path = await self.get_wechat_image_path(pic_url) if pic_url else ""
+            wechat_text = "\n".join(filter(None, [
+                product_title,
+                f"价格: {price_text}",
+                f"渠道: {mall}",
+                f"时间: {product_time}",
+                f"链接: {article_url}" if article_url else "",
+                f"淘口令: {rebate_tpwd}" if rebate_tpwd else "",
+            ]))
+            ok = await self.wechat_notifier.send_message(
+                **options,
+                text=wechat_text,
+                media_path=wechat_image_path,
+            )
+            return ok, "" if ok else "发送失败"
+
+        raise ValueError(f"未知通知渠道 {channel}")
+
+    async def _deliver_scan(self, scheme, new_products):
+        """恢复本方案待投递的渠道，首轮基线与升级前的历史数据均不会入队。"""
+        jobs = self.db.due_deliveries(scheme["id"])
+        if not jobs:
+            await self._apply_rebate_to_products(new_products)
+            return
+        newly_found = {item["db_id"]: item for item in new_products}
+        products = {}
+        routes = self._notification_routes(scheme)
+        for job in jobs:
+            product_id, channel = job["product_id"], job["channel"]
+            if not self.db.claim_delivery(job):
+                continue
+            if channel not in routes:
+                self.db.finish_delivery(scheme["id"], job, "skipped", "渠道已关闭")
+                continue
+            try:
+                if product_id not in products:
+                    product = newly_found.pop(product_id, None) or json.loads(job["raw_data"])
+                    product["db_id"] = product_id
+                    if not product.get("source_article_url"):
+                        await self._apply_rebate_to_products([product])
+                    products[product_id] = product
+                ok, error = await self._send_channel(scheme, products[product_id], channel, routes[channel])
+            except Exception as exc:
+                ok, error = False, str(exc)
+            self.db.finish_delivery(scheme["id"], job, "success" if ok else "failed", error)
+            await asyncio.sleep(0.1)
+        # Schemes with no active route still show direct links in their deal history.
+        await self._apply_rebate_to_products(list(newly_found.values()))
+
+    async def send_notifications(self, scheme, products, allow_when_stopped=False):
+        """立即发送调用方给出的商品，常驻和手动巡检均通过持久队列投递。"""
+        routes = self._notification_routes(scheme)
         for product in products:
             if not self.running and not allow_when_stopped:
-                break
-
-            try:
-                product_title = self._clean_display_text(product.get("article_title"), "未命名好价")[:90]
-                price_text = self.format_price_text(product)
-                mall = self._clean_display_text(product.get("article_mall"), "精选渠道")
-                product_time = self.format_product_time(product)
-                sent_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                article_url = product.get("article_url", "")
-                source_article_url = product.get("source_article_url", "")
-                rebate_converted = bool(product.get("rebate_converted"))
-                direct_unwrapped = bool(product.get("direct_unwrapped"))
-                direct_links = product.get("direct_links") or []
-                rebate_info = str(product.get("rebate_info") or "")
-                rebate_tpwd = str(product.get("rebate_tpwd") or "")
-                pic_url = self.normalize_image_url(self.get_product_image_url(product))
-                source_tag = product.get("source", "smzdm")
-                matched_kw = product.get("matched_keyword", "")
-                db_id = product.get("db_id") or 0
-
-                plat_names = {"jd": "京东", "taobao": "淘宝/天猫", "pdd": "拼多多", "vip": "唯品会"}
-                primary_btn_label = (
-                    "💸 走我的返利直达"
-                    if rebate_converted
-                    else ("🚀 直达商品/领券页" if direct_unwrapped else "查看详情/领券")
-                )
-
-                card_title = f"【{price_text}】{product_title[:36]}"
-                message_parts = [
-                    f"### {product_title}",
-                    "",
-                    f"- **到手价**: {price_text}",
-                    f"- **自购返利**: 💸 {rebate_info}" if rebate_converted and rebate_info else "",
-                    "- **直达模式**: 🚀 已自动剥壳直达商品页" if (direct_unwrapped and not rebate_converted) else "",
-                    f"- **专属淘口令**: `{rebate_tpwd}`" if rebate_tpwd else "",
-                    f"- **来源渠道**: {mall}",
-                    f"- **命中词**: {matched_kw}" if matched_kw else "",
-                    f"- **发布时间**: {product_time}" if product_time else "",
-                ]
-                message_parts = [line for line in message_parts if line != ""]
-
-                public_image_url = ""
-                if pic_url and dingtalk_webhook:
-                    public_image_url = await self.get_dingtalk_image_url(pic_url)
-                    if public_image_url:
-                        message_parts.append("")
-                        message_parts.append(f"![商品图片]({public_image_url})")
-
-                if len(direct_links) > 1:
-                    message_parts.append("")
-                    message_parts.append("**线报内直达链接**:")
-                    for idx, dl in enumerate(direct_links, start=1):
-                        p_name = plat_names.get(dl.get("platform", ""), "商品")
-                        tag = "💸 返利直达" if dl.get("converted") else "🚀 直达链接"
-                        dl_url = dl.get("url") or ""
-                        dl_tpwd = dl.get("tpwd") or ""
-                        if dl_url:
-                            extra = f" | 口令 `{dl_tpwd}`" if dl_tpwd else ""
-                            message_parts.append(f"{idx}. [{tag} · {p_name}]({dl_url}){extra}")
-                        elif dl_tpwd:
-                            message_parts.append(f"{idx}. {tag} · {p_name} 口令: `{dl_tpwd}`")
-
-                if article_url:
-                    message_parts.append("")
-                    message_parts.append(f"[{primary_btn_label}]({article_url})")
-                if source_article_url and source_article_url != article_url:
-                    message_parts.append(f"[查看原线报/凑单说明]({source_article_url})")
-
-                markdown_body = "\n".join(message_parts)
-                context = {
-                    "id": str(product.get("article_id", "")),
-                    "title": product_title,
-                    "price": price_text,
-                    "price_num": product.get("parsed_price"),
-                    "mall": mall,
-                    "source": source_tag,
-                    "time": product_time or sent_time,
-                    "scheme": scheme.get("name", ""),
-                    "keyword": matched_kw,
-                    "rebate_converted": rebate_converted,
-                    "direct_unwrapped": direct_unwrapped,
-                    "rebate_info": rebate_info,
-                    "tpwd": rebate_tpwd,
-                }
-
-                sent_any = False
-
-                # 1. Bark (iPhone)
-                if use_bark:
-                    bark_lines = [f"💰 {price_text} | {mall}"]
-                    if rebate_converted:
-                        bark_lines.append(f"💸 已转我的返利 ({rebate_info or '点击直达'})")
-                    elif direct_unwrapped:
-                        bark_lines.append("🚀 已剥壳提取直达链接（点击免二次跳转）")
-                    if rebate_tpwd:
-                        bark_lines.append(f"📋 淘口令已备好(长按复制): {rebate_tpwd}")
-                    bark_lines.append(f"🎯 方案: {scheme.get('name', '')}")
-                    bark_body = "\n".join(bark_lines)
-                    ok, err_msg = await self.bark_notifier.send(
-                        bark_url_or_keys=bark_target,
-                        title=product_title,
-                        body=bark_body,
-                        click_url=article_url,
-                        icon_url=pic_url,
-                        group=bark_group,
-                        level=bark_level,
-                        sound=bark_sound,
-                        copy_text=rebate_tpwd,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "bark", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 2. 钉钉机器人
-                if dingtalk_webhook:
-                    ok = await self.notifier.send_message(
-                        webhook_url=dingtalk_webhook,
-                        message=markdown_body,
-                        secret=dingtalk_secret,
-                        message_type="actionCard",
-                        title=card_title,
-                        single_title=primary_btn_label,
-                        single_url=article_url or "https://www.smzdm.com",
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "dingtalk", "success" if ok else "failed", "" if ok else "send failed")
-                    sent_any = sent_any or ok
-
-                # 3. 公众号 - WxPusher
-                if use_wxpusher:
-                    ok = await self.wxpusher_notifier.send_markdown(
-                        app_token=wxpusher_token,
-                        title=card_title,
-                        text=markdown_body,
-                        uid=wxpusher_uid,
-                        url=article_url,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "wxpusher", "success" if ok else "failed", "" if ok else "send failed")
-                    sent_any = sent_any or ok
-
-                # 4. 公众号 - PushPlus
-                if use_pushplus:
-                    ok, err_msg = await self.pushplus_notifier.send_markdown(
-                        token=pushplus_token,
-                        title=card_title,
-                        content=markdown_body,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "pushplus", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 5. 公众号 - 自有官方模板消息
-                if use_wechat_mp:
-                    ok, err_msg = await self.wx_cloud_notifier.send_mp_template(
-                        appid=wechat_mp_appid,
-                        secret=wechat_mp_secret,
-                        template_id=wechat_mp_tpl_id,
-                        openids=wechat_mp_openids,
-                        context=context,
-                        click_url=article_url,
-                        data_template_json=wechat_mp_data_tpl,
-                        mini_appid=wechat_mp_mini_appid,
-                        mini_page=wechat_mp_mini_page,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "wechat_mp", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 5b. 飞书通知（应用直发优先，其次群自定义机器人 Webhook）
-                if use_feishu:
-                    feishu_md_lines = [
-                        f"**{product_title}**",
-                        f"**到手价**：{price_text}",
-                        f"**渠道**：{mall}",
-                    ]
-                    if rebate_converted:
-                        feishu_md_lines.append(f"**自购返利**：💸 {rebate_info or '已走我的返利'}")
-                    elif direct_unwrapped:
-                        feishu_md_lines.append("**直达链接**：🚀 已自动剥壳，点击下方按钮直达")
-                    if rebate_tpwd:
-                        feishu_md_lines.append(f"**淘口令**：`{rebate_tpwd}`")
-                    if matched_kw:
-                        feishu_md_lines.append(f"**命中词**：{matched_kw}")
-                    if product_time:
-                        feishu_md_lines.append(f"**发布时间**：{product_time}")
-                    if len(direct_links) > 1:
-                        feishu_md_lines.append("**更多直达入口**：")
-                        for idx, dl in enumerate(direct_links, start=1):
-                            p_name = plat_names.get(dl.get("platform", ""), "商品")
-                            tag = "💸 返利" if dl.get("converted") else "🚀 直达"
-                            dl_url = dl.get("url") or ""
-                            dl_tpwd = dl.get("tpwd") or ""
-                            if dl_url:
-                                extra = f"（口令 `{dl_tpwd}`）" if dl_tpwd else ""
-                                feishu_md_lines.append(f"{idx}. [{tag}·{p_name}]({dl_url}){extra}")
-                            elif dl_tpwd:
-                                feishu_md_lines.append(f"{idx}. {tag}·{p_name} 口令：`{dl_tpwd}`")
-                    feishu_md = "\n".join(feishu_md_lines)
-                    card_tpl = "orange" if rebate_converted else ("blue" if direct_unwrapped else "green")
-                    if use_feishu_app:
-                        ok, err_msg = await self.feishu_app_notifier.send_card(
-                            app_id=feishu_app_id,
-                            app_secret=feishu_app_secret,
-                            chat_id=eff_feishu_chat_id,
-                            title=card_title,
-                            markdown=feishu_md,
-                            url=article_url or "https://www.smzdm.com",
-                            btn_text=primary_btn_label,
-                            secondary_url=source_article_url,
-                            secondary_btn_text="查看原线报",
-                            template=card_tpl,
-                        )
-                    else:
-                        ok, err_msg = await self.feishu_notifier.send_card(
-                            webhook=eff_feishu_webhook,
-                            secret=feishu_secret,
-                            title=card_title,
-                            markdown=feishu_md,
-                            url=article_url or "https://www.smzdm.com",
-                            btn_text=primary_btn_label,
-                            secondary_url=source_article_url,
-                            secondary_btn_text="查看原线报",
-                            template=card_tpl,
-                        )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "feishu", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 6. 小程序 - 官方订阅消息
-                if use_wx_mini:
-                    ok, err_msg = await self.wx_cloud_notifier.send_mini_subscribe(
-                        appid=wx_mini_appid,
-                        secret=wx_mini_secret,
-                        template_id=wx_mini_tpl_id,
-                        openids=wx_mini_openids,
-                        context=context,
-                        page=wx_mini_page,
-                        click_url=article_url,
-                        data_template_json=wx_mini_data_tpl,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "wx_mini", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 7. 小程序 - 自有云函数 / 后端 Webhook
-                if use_custom_wh:
-                    wh_payload = {
-                        "event": "new_deal",
-                        "sent_at": sent_time,
-                        "scheme": {
-                            "id": scheme["id"],
-                            "name": scheme.get("name", ""),
-                            "category": scheme.get("category", "custom"),
-                        },
-                        "deal": {
-                            **context,
-                            "url": article_url,
-                            "source_url": source_article_url,
-                            "direct_links": direct_links,
-                            "image_url": pic_url,
-                        },
-                    }
-                    ok, err_msg = await self.custom_webhook_notifier.send_event(
-                        webhook_url=custom_wh_url,
-                        payload=wh_payload,
-                        secret=custom_wh_secret,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "custom_webhook", "success" if ok else "failed", "" if ok else err_msg)
-                    sent_any = sent_any or ok
-
-                # 8. 本地微信桥接（兼容保留）
-                if use_local_wechat:
-                    wechat_image_path = await self.get_wechat_image_path(pic_url) if pic_url else ""
-                    wechat_text = "\n".join(filter(None, [
-                        product_title,
-                        f"价格: {price_text}",
-                        f"渠道: {mall}",
-                        f"时间: {product_time}",
-                        f"链接: {article_url}" if article_url else "",
-                    ]))
-                    ok = await self.wechat_notifier.send_message(
-                        conversation_id=str(scheme.get("wechat_targets") or ""),
-                        text=wechat_text,
-                        media_path=wechat_image_path,
-                    )
-                    if db_id:
-                        self.db.add_notification_log(scheme["id"], db_id, "wechat", "success" if ok else "failed", "" if ok else "send failed")
-                    sent_any = sent_any or ok
-
-                if sent_any and db_id:
-                    self.db.mark_as_notified(db_id)
-
-                await asyncio.sleep(0.5)
-            except Exception as exc:
-                logger.error("单条商品通知发送异常: %s", exc)
+                return
+            for channel, options in routes.items():
+                try:
+                    ok, error = await self._send_channel(scheme, product, channel, options)
+                except Exception as exc:
+                    ok, error = False, str(exc)
+                if product.get("db_id"):
+                    self.db.add_notification_log(scheme["id"], product["db_id"], channel, "success" if ok else "failed", error)
+                    if ok:
+                        self.db.mark_as_notified(product["db_id"])
 
     async def start_monitoring(self):
         """启动所有激活方案的后台轮询任务。"""

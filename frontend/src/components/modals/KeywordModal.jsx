@@ -3,6 +3,8 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { apiRequest } from "@/helpers/api";
+import { useMutation } from "@tanstack/react-query";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -31,6 +33,13 @@ export default function KeywordModal({ mode, initial, onSubmit, onClose }) {
     allow_unknown_price:
       initial?.allow_unknown_price === undefined ? true : Boolean(initial.allow_unknown_price),
   });
+  const [sample, setSample] = useState("");
+  const preview = useMutation({
+    mutationFn: (payload) => apiRequest("/api/keywords/preview", {
+      method: "POST", body: JSON.stringify(payload),
+    }).then((response) => response.data),
+  });
+  const currentPreview = preview.variables?.rule === form && preview.variables?.title === sample;
   const title = mode === "edit" ? "编辑监控关键词与过滤规则" : "添加监控关键词";
 
   function submitForm(event) {
@@ -143,6 +152,20 @@ export default function KeywordModal({ mode, initial, onSubmit, onClose }) {
             />
           </div>
 
+          <section className="col-span-2 grid gap-2 rounded-lg border border-primary/25 bg-primary/5 p-3">
+            <Label htmlFor="rule-sample">标题试跑</Label>
+            <div className="flex gap-2">
+              <Input id="rule-sample" placeholder="粘贴一条商品标题" value={sample}
+                onChange={(event) => setSample(event.target.value)} />
+              <Button type="button" variant="secondary" disabled={!sample.trim() || preview.isPending}
+                onClick={() => preview.mutate({ title: sample, rule: form })}>试跑标题</Button>
+            </div>
+            <p aria-live="polite" className={currentPreview && preview.data ? (preview.data.accepted ? "text-xs text-emerald-500" : "text-xs text-amber-500") : "text-xs text-muted-foreground"}>
+              {currentPreview && preview.data
+                ? (preview.data.reason + " · " + (preview.data.price == null ? "价格未知" : "识别价 ¥" + preview.data.price.toFixed(2)))
+                : currentPreview && preview.error ? preview.error.message : "使用当前词组与价格条件试算，无需保存。"}
+            </p>
+          </section>
           <DialogFooter className="col-span-2 mt-1">
             <Button type="button" variant="outline" onClick={onClose}>取消</Button>
             <Button type="submit">保存</Button>

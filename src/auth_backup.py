@@ -314,6 +314,12 @@ class DataBackupManager:
                 "bark_url": s.get("bark_url", ""),
                 "mp_enabled": bool(s.get("mp_enabled", True)),
                 "mini_enabled": bool(s.get("mini_enabled", True)),
+                "wechat_enabled": bool(s.get("wechat_enabled", False)),
+                "wechat_targets": s.get("wechat_targets", ""),
+                "wechat_account_id": s.get("wechat_account_id", ""),
+                "feishu_enabled": bool(s.get("feishu_enabled", True)),
+                "feishu_webhook": s.get("feishu_webhook", ""),
+                "feishu_chat_id": s.get("feishu_chat_id", ""),
                 "keywords": clean_kws,
             })
 
@@ -378,6 +384,12 @@ class DataBackupManager:
                     wxpusher_uid=item.get("wxpusher_uid", ""),
                     bark_enabled=bool(item.get("bark_enabled", True)),
                     bark_url=item.get("bark_url", ""),
+                    wechat_enabled=bool(item.get("wechat_enabled", False)),
+                    wechat_targets=item.get("wechat_targets", ""),
+                    wechat_account_id=item.get("wechat_account_id", ""),
+                    feishu_enabled=bool(item.get("feishu_enabled", True)),
+                    feishu_webhook=item.get("feishu_webhook", ""),
+                    feishu_chat_id=item.get("feishu_chat_id", ""),
                     mp_enabled=bool(item.get("mp_enabled", True)),
                     mini_enabled=bool(item.get("mini_enabled", True)),
                 )

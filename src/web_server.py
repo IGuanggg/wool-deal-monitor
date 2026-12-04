@@ -160,6 +160,11 @@ class KeywordCreate(BaseModel):
     allow_unknown_price: bool = True
 
 
+class KeywordPreview(BaseModel):
+    title: str
+    rule: KeywordCreate
+
+
 class KeywordUpdate(BaseModel):
     keyword: Optional[str] = None
     category_id: Optional[str] = None
@@ -606,6 +611,12 @@ async def restore_db_snapshot(filename: str):
 
 
 # ==================== 内置多品类预设库 API ====================
+@app.post("/api/keywords/preview")
+async def preview_keyword(req: KeywordPreview):
+    result = monitor.evaluate_product({"article_title": req.title}, req.rule.model_dump())
+    return {"success": True, "data": result}
+
+
 @app.get("/api/presets")
 async def get_presets():
     existing_names = [s["name"] for s in db.get_schemes()]
@@ -645,6 +656,31 @@ async def get_schemes():
     return {"success": True, "data": db.get_schemes()}
 
 
+def _expected_sources_for_keywords(keywords: List[Dict[str, Any]]) -> List[str]:
+    """推导当前方案配置的数据源列表，确保尚未抓取或从未成功的来源也会展示状态。"""
+    sources: List[str] = []
+    hxm5_on = str(db.get_config("hxm5_enabled") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    xb_on = str(db.get_config("xianbao_enabled") or "true").strip().lower() in {"1", "true", "yes", "on"}
+    has_rss = bool((db.get_config("custom_rss_urls") or "").strip())
+
+    def _add(src: str) -> None:
+        if src not in sources:
+            sources.append(src)
+
+    for kw in keywords or []:
+        scope = str(kw.get("source_scope") or "all").strip().lower()
+        if scope in ("all", "smzdm"):
+            _add("smzdm")
+        if scope in ("all", "hxm5") and hxm5_on:
+            _add("hxm5")
+        if scope in ("all", "xianbao"):
+            if xb_on:
+                _add("xianbao")
+            if has_rss:
+                _add("rss")
+    return sources
+
+
 @app.get("/api/schemes/{scheme_id}")
 async def get_scheme(scheme_id: int):
     scheme = db.get_scheme(scheme_id)
@@ -654,6 +690,10 @@ async def get_scheme(scheme_id: int):
     scheme["recent_products"] = db.get_recent_products(scheme_id, 60)
     scheme["notification_stats"] = db.get_notification_stats(scheme_id)
     scheme["notification_logs"] = db.get_recent_notification_logs(scheme_id, 30)
+    scheme["source_health"] = db.get_source_health(
+        scheme_id,
+        expected_sources=_expected_sources_for_keywords(scheme["keywords"]),
+    )
     return {"success": True, "data": scheme}
 
 
@@ -1072,7 +1112,7 @@ async def convert_existing_product_rebate(product_id: int):
             "converted": bool(product_dict.get("rebate_converted")),
             "message": f"转链成功 ({summary})" if product_dict.get("rebate_converted") else "未匹配到可用返利通道或非返利链接，已尝试剥离推广尾巴",
             "data": {
-                "final_url": product_dict.get("article_url"),
+                "final_url": product_dict.get("rebate_url") if product_dict.get("rebate_converted") else product_dict.get("article_url"),
                 "tpwd": product_dict.get("rebate_tpwd", ""),
                 "rebate_info": summary,
             },

@@ -51,7 +51,7 @@ DEAL_PRESETS: List[Dict[str, Any]] = [
                 "price_min": 0,
                 "price_max": 9.9,
                 "must_contain": "试用|体验|U先|小样|派样|新客|片",
-                "exclude_words": "成人|老人|宠物|狗|猫|整箱|囤货|6包|8包",
+                "exclude_words": "成人|老人|宠物|狗用|猫用|整箱|囤货|6包|8包",
                 "allow_unknown_price": True,
             },
             {
@@ -60,7 +60,7 @@ DEAL_PRESETS: List[Dict[str, Any]] = [
                 "price_min": 0,
                 "price_max": 9.9,
                 "must_contain": "试用|体验|U先|小样|派样|新客|片",
-                "exclude_words": "成人|老人|宠物|狗|猫|整箱|囤货|6包|8包",
+                "exclude_words": "成人|老人|宠物|狗用|猫用|整箱|囤货|6包|8包",
                 "allow_unknown_price": True,
             },
             {
@@ -240,7 +240,7 @@ DEAL_PRESETS: List[Dict[str, Any]] = [
                 "price_min": 0,
                 "price_max": 9.9,
                 "must_contain": "隔尿垫|护理垫",
-                "exclude_words": "宠物|狗|猫|老人|成人",
+                "exclude_words": "宠物|狗用|猫用|老人|成人",
                 "allow_unknown_price": True,
             },
         ],

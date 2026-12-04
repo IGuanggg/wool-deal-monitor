@@ -90,6 +90,7 @@ class Hxm5Crawler:
         session: aiohttp.ClientSession,
         keyword: str,
         page: int,
+        raise_on_error: bool = False,
     ) -> List[Dict[str, Any]]:
         url = f"{self.base_url}/api?search={quote(keyword)}&page={page}"
         body = build_guard_body(
@@ -108,15 +109,23 @@ class Hxm5Crawler:
                 timeout=aiohttp.ClientTimeout(total=25),
             ) as resp:
                 if resp.status != 200:
-                    logger.warning("线报屋搜索 HTTP %s (关键词=%s, 第%s页)", resp.status, keyword, page)
+                    msg = f"HTTP {resp.status}"
+                    logger.warning("线报屋搜索 %s (关键词=%s, 第%s页)", msg, keyword, page)
+                    if raise_on_error:
+                        raise RuntimeError(msg)
                     return []
                 payload = await resp.json(content_type=None)
         except Exception as exc:  # noqa: BLE001
             logger.warning("线报屋搜索请求失败 (关键词=%s): %s", keyword, exc)
+            if raise_on_error:
+                raise
             return []
 
         if not isinstance(payload, dict) or payload.get("code") != 200:
+            msg = f"接口返回异常: {str(payload)[:100]}"
             logger.warning("线报屋返回异常 (关键词=%s): %s", keyword, str(payload)[:120])
+            if raise_on_error:
+                raise RuntimeError(msg)
             return []
         rows = ((payload.get("data") or {}).get("list") or [])
         return rows if isinstance(rows, list) else []
@@ -184,6 +193,7 @@ class Hxm5Crawler:
         keyword: str,
         pages: int = 1,
         limit: int = 20,
+        raise_on_error: bool = False,
     ) -> List[Dict[str, Any]]:
         """按关键词检索线报屋，返回标准化后的线报列表。"""
         pages = max(1, min(int(pages or 1), 5))
@@ -191,7 +201,12 @@ class Hxm5Crawler:
         seen = set()
 
         for page in range(1, pages + 1):
-            rows = await self._fetch_page(session, keyword, page)
+            rows = await self._fetch_page(
+                session,
+                keyword,
+                page,
+                raise_on_error=(raise_on_error and page == 1),
+            )
             if not rows:
                 break
             for row in rows:
